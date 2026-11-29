@@ -181,6 +181,7 @@ MANUAL_OVERFLOW_SECONDS = 300          # 超员持续多久后允许回收连接
 MAX_PREAUTH_INBOUND = 64               # 未完成握手的并发上限
 MAX_PREAUTH_PER_IP = 16                # 单个远端 IP 的未完成握手上限
 MAX_INBOUND_PER_IP = 32                # 单个远端 IP 的已建立被动连接上限
+IPV6_LIMIT_PREFIX = 64                 # IPv6 per-IP 限制按 /64 聚合，防源地址轮换绕过
 NEIGHBOR_ROTATE_SECONDS = 60           # 主动邻居满员后，每隔多久轮换一批
 NEIGHBOR_ROTATE_BATCH = 10             # 每批最多轮换多少个主动邻居（同时不超过上限的 10%）
 NEIGHBOR_MIN_AGE_SECONDS = 30          # 新建立的连接至少保持多久才允许被轮换
@@ -204,6 +205,7 @@ PEER_RECONNECT_COOLDOWN_SECONDS = 60  # 主动连接断开后，该节点冷却�
 PEER_REMOVE_IGNORE_SECONDS = 600      # 用户删除节点后，忽略其自动重连/推荐的时长
 MAX_DIAL_FAILURES = 10              # 连续失败达到 10 次后从节点列表移除
 RATE_LIMIT_PER_SECOND = 120
+RATE_LIMIT_BYTES_PER_SECOND = 10 * 1024 * 1024  # 单连接每秒入站字节上限（留出整队刷新的余量）
 BAD_FRAME_WINDOW_SECONDS = 10.0      # 无效帧计数窗口
 BAD_FRAME_LIMIT = 30                 # 单连接窗口内无效帧上限，超过则断开
 HANDSHAKE_TIMEOUT_SECONDS = 10
@@ -213,6 +215,7 @@ RELAY_TTL_DEFAULT = 8
 RELAY_TTL_MAX = 16
 MAX_RELAY_HASHES = 50000
 MAX_RELAY_DROPPED = 10000   # 已验证但因 TTL/投递失败未转发的摘要上限
+RELAY_DEDUP_TTL_SECONDS = 20 * 60   # 去重/丢弃缓存保留时长（覆盖 10 分钟信封时间窗）
 RELAY_BATCH_INTERVAL_SECONDS = 1.0  # 中继聚合窗口：每秒把窗口内的信封合并成一批转发
 RELAY_BATCH_MAX_ITEMS = 64
 RELAY_BATCH_MAX_BYTES = 96 * 1024
@@ -225,6 +228,10 @@ MAX_PEER_VERIFY_QUEUE = 512          # 待验证候选上限，溢出直接丢�
 PEER_VERIFY_PER_WINDOW = 20          # 单个邻居每个窗口最多提交的候选数
 PEER_VERIFY_GLOBAL_PER_WINDOW = 60   # 全节点每个窗口的候选探测总配额
 PEER_VERIFY_WINDOW_SECONDS = 60.0    # 候选配额窗口长度
+# 公网候选只允许探测这些端口，避免被邻居当作任意端口的扫描器/连接放大器
+PUBLIC_PROBE_PORTS = frozenset({80, 443, DEFAULT_PORT})
+PEER_PRIVATE_SCOPE_V4_PREFIX = 16    # 私网候选限同一 /16 范围
+PEER_PRIVATE_SCOPE_V6_PREFIX = 64    # IPv6 私网候选限同一 /64 范围
 HELLO_TS_WINDOW_MS = 2 * 60 * 1000   # 握手时间戳允许的偏差窗口
 ACK_CACHE_LIMIT = 2048               # 已发送 ACK 信封缓存上限（防重复重放触发重新挖矿）
 ACK_DUP_MIN_INTERVAL_MS = 1000       # 同一消息重复 ACK 的最小重发间隔
@@ -2653,6 +2660,7 @@ class PeerConn:
     closed: bool = False
     rate_window: float = 0.0
     rate_count: int = 0
+    rate_bytes: int = 0
     reject_window: float = 0.0
     reject_count: int = 0
     reject_suppressed: int = 0
@@ -2769,13 +2777,13 @@ class DchatNode:
         self._outgoing_files: dict[tuple[str, str], dict] = {}
         self._file_progress_ts: dict[tuple[str, str], float] = {}
         self._last_file_cleanup = 0.0
-        self._relay_hashes: dict[str, None] = {}
+        self._relay_hashes: dict[str, float] = {}   # 摘要 -> 过期时间（monotonic）
         self._relay_dropped: "OrderedDict[str, dict]" = OrderedDict()
         self._relay_queue: list[tuple[dict, tuple[str, ...], int]] = []
         self._relay_queue_bytes = 0
         self._relay_flush_task: Optional[asyncio.Task] = None
         self._ack_cache: "OrderedDict[tuple[str, str], dict]" = OrderedDict()
-        self._verify_queue: list[tuple[str, str, bool]] = []
+        self._verify_queue: list[tuple[str, str, bool, str]] = []
         self._verify_task: Optional[asyncio.Task] = None
         self._probe_tasks: set[asyncio.Task] = set()
         self._verify_cooldown: "OrderedDict[tuple[str, str], float]" = OrderedDict()
@@ -2930,13 +2938,35 @@ class DchatNode:
             1 for conn in self.connections.values() if conn.outbound is outbound
         )
 
+    @staticmethod
+    def _ip_limit_key(remote_ip: str) -> str:
+        """连接限制的聚合键：IPv6 按 /64 归并，避免轮换源地址绕过 per-IP 限制。"""
+        text = (remote_ip or "").split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(text)
+        except ValueError:
+            return text
+        if ip.version == 6:
+            if ip.ipv4_mapped is not None:
+                return str(ip.ipv4_mapped)
+            try:
+                return str(
+                    ipaddress.ip_network(
+                        f"{ip}/{IPV6_LIMIT_PREFIX}", strict=False
+                    )
+                )
+            except ValueError:
+                return ip.compressed
+        return str(ip)
+
     def _count_inbound_from(self, remote_ip: str) -> int:
         if not remote_ip:
             return 0
+        key = self._ip_limit_key(remote_ip)
         return sum(
             1
             for conn in self.connections.values()
-            if not conn.outbound and conn.remote_ip == remote_ip
+            if not conn.outbound and self._ip_limit_key(conn.remote_ip) == key
         )
 
     def _attach_capacity_ok(
@@ -3226,8 +3256,8 @@ class DchatNode:
         # 入站端点来自对端自报的 listen_port，未经真实拨号验证，不写入可信节点表
         self.store.mark_peer_seen(node_id, endpoint if conn.outbound else None)
         # advertise 只作为候选：经过独立探测且身份匹配后才写入节点表。
-        # 私网/回环候选只在对方本身来自私网时允许，避免公网邻居把我们当内网探测器。
-        allow_private = self._is_private_host(conn.remote_ip)
+        # 私网候选只接受同一私网范围内的邻居，避免被邻居借本机探测其他网段。
+        allow_private = self._candidate_private_allowed(conn, conn.advertise)
         if (
             conn.advertise
             and conn.advertise != (endpoint or "")
@@ -3270,9 +3300,10 @@ class DchatNode:
         if isinstance(remote, (tuple, list)) and remote:
             conn.remote_ip = str(remote[0])
         remote_ip = conn.remote_ip
-        # 单个 IP 不能占满握手/被动连接名额，避免一条公网地址把入站服务堵死
-        if remote_ip:
-            pending = self._preauth_by_ip.get(remote_ip, 0)
+        # per-IP 限制按 IPv6 /64 聚合；单个地址段不能占满握手/被动连接名额
+        limit_key = self._ip_limit_key(remote_ip) if remote_ip else ""
+        if limit_key:
+            pending = self._preauth_by_ip.get(limit_key, 0)
             if pending >= MAX_PREAUTH_PER_IP:
                 with contextlib.suppress(Exception):
                     await ws.close(1013, "too many pending handshakes from ip")
@@ -3282,19 +3313,22 @@ class DchatNode:
                     await ws.close(1013, "too many connections from ip")
                 return
         self._preauth_inbound += 1
-        if remote_ip:
-            self._preauth_by_ip[remote_ip] = self._preauth_by_ip.get(remote_ip, 0) + 1
+        if limit_key:
+            self._preauth_by_ip[limit_key] = self._preauth_by_ip.get(limit_key, 0) + 1
         try:
             try:
-                await self._handshake(conn)
+                # 整个握手统一走一个总超时，避免分步超时把未认证槽位占用翻倍
+                await asyncio.wait_for(
+                    self._handshake(conn), timeout=HANDSHAKE_TIMEOUT_SECONDS
+                )
             finally:
                 self._preauth_inbound = max(0, self._preauth_inbound - 1)
-                if remote_ip:
-                    remaining = self._preauth_by_ip.get(remote_ip, 0) - 1
+                if limit_key:
+                    remaining = self._preauth_by_ip.get(limit_key, 0) - 1
                     if remaining > 0:
-                        self._preauth_by_ip[remote_ip] = remaining
+                        self._preauth_by_ip[limit_key] = remaining
                     else:
-                        self._preauth_by_ip.pop(remote_ip, None)
+                        self._preauth_by_ip.pop(limit_key, None)
             if conn.probe:
                 # 探测连接只用于校验候选地址/身份，不进入节点表
                 await conn.close(1000, "probe done")
@@ -3305,6 +3339,9 @@ class DchatNode:
         except ProtocolError as exc:
             log.info("入站握手失败：%s", exc)
             await conn.close(1008, "handshake failed")
+        except asyncio.TimeoutError:
+            log.info("入站握手超时")
+            await conn.close(1008, "handshake timeout")
         except ConnectionClosed:
             pass
         except Exception as exc:
@@ -3597,9 +3634,13 @@ class DchatNode:
         if now - conn.rate_window >= 1.0:
             conn.rate_window = now
             conn.rate_count = 0
+            conn.rate_bytes = 0
         conn.rate_count += 1
+        conn.rate_bytes += len(raw)
         if conn.rate_count > RATE_LIMIT_PER_SECOND:
             raise ProtocolError("消息速率过高")
+        if conn.rate_bytes > RATE_LIMIT_BYTES_PER_SECOND:
+            raise ProtocolError("流量速率过高")
         try:
             message = json.loads(raw)
         except json.JSONDecodeError as exc:
@@ -4077,6 +4118,10 @@ class DchatNode:
                     raise ProtocolError("验证失败次数过多") from exc
             except Exception as exc:
                 log.debug("处理中继条目异常：%r", exc)
+                # 异常路径同样计入坏帧，避免持续触发异常分支而不断开
+                conn.note_bad_frame()
+                if conn.bad_count > BAD_FRAME_LIMIT:
+                    raise ProtocolError("处理失败次数过多") from exc
 
     async def _consume_relay_item(self, conn: PeerConn, message: Any) -> None:
         if not isinstance(message, dict):
@@ -4094,10 +4139,14 @@ class DchatNode:
             return
         # 先用廉价哈希去重：重复条目不再支付 Ed25519 验签成本
         digest = envelope_hash(envelope)
-        if digest in self._relay_hashes:
+        if self._relay_hash_seen(digest):
             # 重复信封直接丢弃，不再触发 ACK 重发（避免 ACK 泛洪放大）
             return
         dropped = self._relay_dropped.get(digest)
+        if dropped is not None and dropped.get("expire", 0.0) <= time.monotonic():
+            # 缓存过期后必须走完整验签，避免旧信封被高 TTL 副本复活
+            self._relay_dropped.pop(digest, None)
+            dropped = None
         if dropped is not None:
             # 之前已验签通过，只是 TTL 不足/投递失败；高 TTL 副本可直接转发，无需再次验签
             if ttl > 1 and dropped["to"] != self.node_id:
@@ -4108,12 +4157,8 @@ class DchatNode:
                     exclude_ids=(conn.node_id, dropped["from_id"]),
                 )
             return
-        try:
-            info = verify_envelope_public(envelope)
-        except ProtocolError:
-            # 负缓存：同一份未通过验证的信封不再重复支付 PoW/验签成本
-            self._remember_relay_hash(digest)
-            raise
+        # 验证失败不写入去重缓存：负缓存插入无需 PoW，会被用来低成本冲刷正缓存
+        info = verify_envelope_public(envelope)
         if info["to"] == self.node_id:
             # 仅中继模式：发往本节点的信封不做本地投递，直接丢弃
             self._remember_dropped(digest, info)
@@ -4128,10 +4173,21 @@ class DchatNode:
             exclude_ids=(conn.node_id, info["from_id"]),
         )
 
+    def _relay_hash_seen(self, digest: str) -> bool:
+        """去重缓存查询：过期条目视为不存在，避免旧信封被长期压制或复活。"""
+        expire = self._relay_hashes.get(digest)
+        if expire is None:
+            return False
+        if expire <= time.monotonic():
+            self._relay_hashes.pop(digest, None)
+            return False
+        return True
+
     def _remember_relay_hash(self, digest: str) -> None:
         if digest in self._relay_hashes:
             self._relay_hashes.pop(digest)
-        self._relay_hashes[digest] = None
+        self._relay_hashes[digest] = time.monotonic() + RELAY_DEDUP_TTL_SECONDS
+        self._prune_relay_caches()
         while len(self._relay_hashes) > MAX_RELAY_HASHES:
             self._relay_hashes.pop(next(iter(self._relay_hashes)))
 
@@ -4140,9 +4196,25 @@ class DchatNode:
         self._relay_dropped[digest] = {
             "from_id": info["from_id"],
             "to": info["to"],
+            "expire": time.monotonic() + RELAY_DEDUP_TTL_SECONDS,
         }
         self._relay_dropped.move_to_end(digest)
+        self._prune_relay_caches()
         while len(self._relay_dropped) > MAX_RELAY_DROPPED:
+            self._relay_dropped.popitem(last=False)
+
+    def _prune_relay_caches(self) -> None:
+        """清理过期的去重缓存；条目按写入时间有序，过期只可能出现在头部。"""
+        now = time.monotonic()
+        while self._relay_hashes:
+            first = next(iter(self._relay_hashes))
+            if self._relay_hashes[first] > now:
+                break
+            self._relay_hashes.pop(first, None)
+        while self._relay_dropped:
+            first = next(iter(self._relay_dropped))
+            if self._relay_dropped[first].get("expire", 0.0) > now:
+                break
             self._relay_dropped.popitem(last=False)
 
     # -- 批量中继：按 1 秒窗口聚合后一次性发出 --------------------------
@@ -4299,12 +4371,25 @@ class DchatNode:
         endpoints = self.store.get_peer_endpoints(peer_id)
         if not endpoints:
             return
+        endpoint = endpoints[0]
+        row = self.store.get_peer(peer_id)
+        manual_source = row is not None and row.get("source") == "manual"
+        try:
+            sock = await self._open_pinned_socket(
+                endpoint,
+                manual_source or self._allow_private_for_endpoint(endpoint),
+                timeout,
+                allow_loopback_literal=manual_source,
+            )
+        except Exception:
+            return
         with contextlib.suppress(Exception):
             await self.connect_endpoint(
-                endpoints[0],
+                endpoint,
                 expected_node_id=peer_id,
                 timeout=timeout,
                 priority=True,
+                sock=sock,
             )
 
     # -- 发送 -----------------------------------------------------------
@@ -4772,6 +4857,8 @@ class DchatNode:
 
     async def _send_peer_list(self, conn: PeerConn) -> None:
         peers = []
+        # 私网端点只发给同处私网的邻居，避免把内网地址泄露给公网节点
+        allow_private = self._is_private_host(conn.remote_ip)
         for row in self.store.list_peers():
             node_id = row["node_id"]
             if node_id == self.node_id or node_id == conn.node_id:
@@ -4783,9 +4870,10 @@ class DchatNode:
             endpoints = row["endpoints_list"]
             if not endpoints:
                 continue
-            # 不把回环/链路本地等对别人无意义的地址扩散出去；本机已知的私网
-            # 端点仍会广播给同处私网的邻居，由接收方按来源再判断是否探测
-            if not self._is_probeable_endpoint(endpoints[0], allow_private=True):
+            # 不把回环/链路本地等对别人无意义的地址扩散出去
+            if not self._is_probeable_endpoint(
+                endpoints[0], allow_private=allow_private
+            ):
                 continue
             peers.append(
                 {
@@ -4826,7 +4914,6 @@ class DchatNode:
         peers = message.get("peers")
         if not isinstance(peers, list):
             raise ProtocolError("节点列表格式错误")
-        allow_private = self._is_private_host(conn.remote_ip)
         for entry in peers[:MAX_PEER_LIST]:
             if not isinstance(entry, dict):
                 continue
@@ -4852,7 +4939,10 @@ class DchatNode:
             if self.store.get_peer(node_id) is not None:
                 continue
             self._queue_peer_verification(
-                conn, node_id, normalized, allow_private=allow_private
+                conn,
+                node_id,
+                normalized,
+                allow_private=self._candidate_private_allowed(conn, normalized),
             )
 
     @staticmethod
@@ -4902,6 +4992,93 @@ class DchatNode:
         except ValueError:
             return True
         return cls._address_probe_allowed(ip, allow_private)
+
+    @staticmethod
+    def _same_private_scope(peer_ip: str, candidate_ip: Any) -> bool:
+        """候选私网地址是否与邻居处于同一私网范围（IPv4 /16、IPv6 /64）。"""
+        try:
+            peer = ipaddress.ip_address((peer_ip or "").split("%", 1)[0])
+        except ValueError:
+            return False
+        if peer.version == 6 and peer.ipv4_mapped is not None:
+            peer = peer.ipv4_mapped
+        if candidate_ip.version == 6 and candidate_ip.ipv4_mapped is not None:
+            candidate_ip = candidate_ip.ipv4_mapped
+        if peer.version != candidate_ip.version:
+            return False
+        prefix = (
+            PEER_PRIVATE_SCOPE_V4_PREFIX
+            if peer.version == 4
+            else PEER_PRIVATE_SCOPE_V6_PREFIX
+        )
+        try:
+            return candidate_ip in ipaddress.ip_network(
+                f"{peer}/{prefix}", strict=False
+            )
+        except ValueError:
+            return False
+
+    def _candidate_private_allowed(self, conn: PeerConn, endpoint: str) -> bool:
+        """私网候选只接受同一私网范围内的邻居；域名候选一律按公网处理。"""
+        if not self._is_private_host(conn.remote_ip):
+            return False
+        try:
+            host = (urlparse(endpoint).hostname or "").split("%", 1)[0]
+        except ValueError:
+            return False
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            # 域名可能被解析到私网，交给 allow_private=False 的解析校验拦截
+            return False
+        if ip.version == 6 and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if not ip.is_private or ip.is_loopback or ip.is_link_local:
+            return False
+        return self._same_private_scope(conn.remote_ip, ip)
+
+    @staticmethod
+    def _allow_private_for_endpoint(endpoint: str) -> bool:
+        """自动重拨策略：只有私网 IP 字面量端点才允许解析到私网。
+
+        域名端点只允许公网地址，避免验证后被 DNS 重绑定到内网（SSRF）。
+        """
+        try:
+            host = (urlparse(endpoint).hostname or "").split("%", 1)[0]
+        except ValueError:
+            return False
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            return False
+        if ip.version == 6 and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        return ip.is_private and not ip.is_loopback and not ip.is_link_local
+
+    @staticmethod
+    def _endpoint_key(endpoint: str) -> str:
+        """候选去重/冷却用的规范化键：统一大小写、端口与 IP 写法。"""
+        try:
+            parsed = urlparse(endpoint)
+            host = (parsed.hostname or "").strip().lower().rstrip(".")
+            port = parsed.port
+        except ValueError:
+            return endpoint
+        if port is None:
+            port = 443 if (parsed.scheme or "").lower() == "wss" else 80
+        if host:
+            if ":" in host:
+                try:
+                    host = ipaddress.IPv6Address(host.split("%", 1)[0]).compressed
+                except ValueError:
+                    pass
+            else:
+                try:
+                    host = socket.inet_ntoa(socket.inet_aton(host))
+                except OSError:
+                    pass
+        path = parsed.path or "/dchat"
+        return f"{(parsed.scheme or '').lower()}://{host}:{port}{path}"
 
     async def _endpoint_allowed_async(self, endpoint: str, allow_private: bool) -> bool:
         """对域名候选做异步 DNS 解析并校验全部解析结果，防止解析到回环/私网。"""
@@ -5004,10 +5181,18 @@ class DchatNode:
         if not self._is_probeable_endpoint(endpoint, allow_private=allow_private):
             log.debug("忽略不可探测的候选地址：%s", endpoint)
             return False
-        key = (node_id, endpoint)
+        if not allow_private and not self._public_probe_port_allowed(endpoint):
+            log.debug("忽略非标准端口的公网候选：%s", endpoint)
+            return False
+        # 统一写法后再去重/冷却，避免同一目标换写法绕过配额
+        endpoint_key = self._endpoint_key(endpoint)
+        key = (node_id, endpoint_key)
         if self._verify_cooldown.get(key, 0.0) > time.monotonic():
             return False
-        if any(item[0] == node_id and item[1] == endpoint for item in self._verify_queue):
+        if any(
+            item[0] == node_id and item[3] == endpoint_key
+            for item in self._verify_queue
+        ):
             return False
         if len(self._verify_queue) >= MAX_PEER_VERIFY_QUEUE:
             log.debug("待验证候选已满，忽略 %s", endpoint)
@@ -5023,10 +5208,22 @@ class DchatNode:
         if not conn.take_verify_credit():
             return False
         self._verify_global_count += 1
-        self._verify_queue.append((node_id, endpoint, allow_private))
+        self._verify_queue.append((node_id, endpoint, allow_private, endpoint_key))
         if self._verify_task is None or self._verify_task.done():
             self._verify_task = self._spawn(self._peer_verify_loop())
         return True
+
+    @staticmethod
+    def _public_probe_port_allowed(endpoint: str) -> bool:
+        """公网候选只探测常见端口，避免被邻居用作任意端口的扫描器。"""
+        try:
+            parsed = urlparse(endpoint)
+            port = parsed.port
+        except ValueError:
+            return False
+        if port is None:
+            port = 443 if (parsed.scheme or "").lower() == "wss" else 80
+        return port in PUBLIC_PROBE_PORTS
 
     async def _peer_verify_loop(self) -> None:
         """最多 PEER_VERIFY_CONCURRENCY 路并发验证候选节点。
@@ -5043,9 +5240,11 @@ class DchatNode:
                         self._probe_tasks, return_when=asyncio.FIRST_COMPLETED
                     )
                     continue
-                node_id, endpoint, allow_private = self._verify_queue.pop(0)
+                node_id, endpoint, allow_private, endpoint_key = (
+                    self._verify_queue.pop(0)
+                )
                 now = time.monotonic()
-                key = (node_id, endpoint)
+                key = (node_id, endpoint_key)
                 if self._verify_cooldown.get(key, 0.0) > now:
                     continue
                 self._verify_cooldown[key] = now + PEER_VERIFY_COOLDOWN_SECONDS
@@ -5161,9 +5360,11 @@ class DchatNode:
             )
             # 自动重拨历史地址：解析一次并固定到通过校验的 IP，防 DNS rebinding。
             # 仅用户手动添加的回环字面量允许重拨，入站自报端点不会进可信表。
+            # 域名端点只允许解析到公网，避免验证后被重绑定到内网（SSRF）。
             manual_source = row is not None and row.get("source") == "manual"
+            allow_private = manual_source or self._allow_private_for_endpoint(endpoint)
             sock = await self._open_pinned_socket(
-                endpoint, True, 8, allow_loopback_literal=manual_source
+                endpoint, allow_private, 8, allow_loopback_literal=manual_source
             )
             await self.connect_endpoint(
                 endpoint,
@@ -5208,9 +5409,13 @@ class DchatNode:
             if conn.outbound
             and conn.node_id not in contact_ids
             and not conn.closed
+            and not conn.priority
             and mono - conn.connected_at >= NEIGHBOR_MIN_AGE_SECONDS
         ]
-        victims.sort(key=lambda conn: conn.connected_at)
+        # 优先轮换自动连接，其次才是已稳定的手动连接；同组内最老优先
+        victims.sort(
+            key=lambda conn: (1 if conn.stabilized_at else 0, conn.connected_at)
+        )
         return victims[: max(0, count)]
 
     def _evict_neighbor(
@@ -5400,17 +5605,31 @@ class DchatNode:
             return
         if active_now < base:
             return
-        if active_now < hard:
-            # 还有预留的手动名额，不做自动轮换，避免挤掉手动连接
+        if self._dialing:
+            # 有拨号在途：等结果落定后再决定是否轮换，避免同一轮重复拨号
             return
-        # 主动邻居（含临时名额）已满：按固定间隔轮换一批非联系人邻居
+        if any(
+            conn.outbound and not conn.closed and conn.priority
+            for conn in self.connections.values()
+        ):
+            # 手动/引导连接仍在保护期内，自动轮换让位
+            return
+        # 基础名额已满且没有拨号在途：按固定间隔轮换一批非联系人邻居
         if mono - self._last_neighbor_rotation_mono < NEIGHBOR_ROTATE_SECONDS:
             return
-        batch = min(self._rotation_batch_size(base), len(candidates))
+        eligible = [
+            (row, endpoint)
+            for row, endpoint in candidates
+            if row["node_id"] not in self._dialing
+            and row["node_id"] not in self.connections
+        ]
+        if not eligible:
+            return
+        batch = min(self._rotation_batch_size(base), len(eligible))
         victims = self._pick_rotation_victims(contact_ids, batch)
         if not victims:
             return
-        picked = candidates[: len(victims)]
+        picked = eligible[: len(victims)]
         self._last_neighbor_rotation_mono = mono
         for victim in victims:
             self._evict_neighbor(victim)
@@ -5505,6 +5724,7 @@ class DchatNode:
                         self._last_file_cleanup = mono
                         self._cleanup_file_storage()
                     self.store.cleanup_seen(now_ms() - SEEN_RETENTION_MS)
+                    self._prune_relay_caches()
                     self.store.prune_peers(
                         MAX_PEER_ROWS,
                         {row["node_id"] for row in self.store.list_contacts()},
@@ -5566,7 +5786,8 @@ def setup_logging(data_dir: Path) -> None:
     logger = logging.getLogger(APP_NAME)
     if any(isinstance(handler, logging.FileHandler) for handler in logger.handlers):
         return
-    logger.setLevel(logging.DEBUG)
+    # 日志只保留 INFO 及以上：逐帧 debug 日志会被邻居刷屏刷满磁盘
+    logger.setLevel(logging.INFO)
     try:
         data_dir.mkdir(parents=True, exist_ok=True)
         handler = RotatingFileHandler(
