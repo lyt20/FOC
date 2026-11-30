@@ -188,6 +188,7 @@ NEIGHBOR_MIN_AGE_SECONDS = 30          # 新建立的连接至少保持多久才
 PASSIVE_NEIGHBOR_CHECK_SECONDS = 50    # 被动邻居检查周期：未达到被动连接上限时不主动断开
 MAX_PEER_LIST = 100
 MAX_PEER_ROWS = 2000
+MAX_PEERS_PER_IP = 2      # 同一解析后 IP 最多保留几个已验证节点，避免一台服务器用大量域名占满节点表
 MAX_ALIAS_CHARS = 64
 MAX_ENDPOINTS_PER_PEER = 3
 MAX_META_BYTES = 4096
@@ -1699,7 +1700,8 @@ CREATE TABLE IF NOT EXISTS peers (
     last_attempt_ms INTEGER NOT NULL DEFAULT 0,
     fail_count INTEGER NOT NULL DEFAULT 0,
     source TEXT,
-    endpoint_trusted INTEGER NOT NULL DEFAULT 0
+    endpoint_trusted INTEGER NOT NULL DEFAULT 0,
+    ip_key TEXT
 );
 CREATE TABLE IF NOT EXISTS seen (
     msg_id TEXT NOT NULL,
@@ -1791,6 +1793,10 @@ class Store:
                 self.conn.execute(
                     "ALTER TABLE peers ADD COLUMN endpoint_trusted INTEGER NOT NULL DEFAULT 0"
                 )
+        # 迁移：记录验证/连接时解析到的 IP，用于限制同一服务器的节点数量
+        if "ip_key" not in peer_cols:
+            with self.conn:
+                self.conn.execute("ALTER TABLE peers ADD COLUMN ip_key TEXT")
         # 迁移：msg_id 改为按发送者作用域，避免跨发送者冲突/抢占
         if self._pk_columns("seen") != ["msg_id", "from_id"]:
             with self.conn:
@@ -2180,6 +2186,7 @@ class Store:
         endpoint: Optional[str] = None,
         source: str = "gossip",
         trusted: bool = False,
+        ip_key: Optional[str] = None,
     ) -> bool:
         row = self.get_peer(node_id)
         endpoints = list(row["endpoints_list"]) if row else []
@@ -2197,25 +2204,47 @@ class Store:
             if row is None:
                 self.conn.execute(
                     "INSERT INTO peers(node_id, endpoints, last_seen_ms, last_attempt_ms, "
-                    "fail_count, source, endpoint_trusted) VALUES(?,?,?,?,?,?,?)",
-                    (node_id, json.dumps(endpoints), 0, 0, 0, source, trusted_flag),
+                    "fail_count, source, endpoint_trusted, ip_key) "
+                    "VALUES(?,?,?,?,?,?,?,?)",
+                    (
+                        node_id,
+                        json.dumps(endpoints),
+                        0,
+                        0,
+                        0,
+                        source,
+                        trusted_flag,
+                        ip_key,
+                    ),
                 )
             else:
                 # 手动添加视为用户明确意图：重置退避，允许重新拨号
                 reset_backoff = source == "manual"
                 self.conn.execute(
                     "UPDATE peers SET endpoints=?, source=?, endpoint_trusted=?, "
-                    "fail_count=?, last_attempt_ms=? WHERE node_id=?",
+                    "fail_count=?, last_attempt_ms=?, ip_key=COALESCE(?, ip_key) "
+                    "WHERE node_id=?",
                     (
                         json.dumps(endpoints),
                         source or row["source"],
                         trusted_flag,
                         0 if reset_backoff else row["fail_count"],
                         0 if reset_backoff else row["last_attempt_ms"],
+                        ip_key,
                         node_id,
                     ),
                 )
         return changed
+
+    def count_peers_by_ip(self, ip_key: Optional[str]) -> int:
+        """统计同一解析后 IP 下已入库的可信节点数，用于限制同服务器节点数量。"""
+        if not ip_key:
+            return 0
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM peers WHERE ip_key=? AND endpoint_trusted=1",
+            (ip_key,),
+        ).fetchone()
+        return int(row["n"] or 0) if row else 0
 
     def get_peer(self, node_id: str) -> Optional[dict]:
         row = self.conn.execute(
@@ -2252,7 +2281,12 @@ class Store:
             return []
         return list(peer["endpoints_list"])
 
-    def mark_peer_seen(self, node_id: str, endpoint: Optional[str] = None) -> None:
+    def mark_peer_seen(
+        self,
+        node_id: str,
+        endpoint: Optional[str] = None,
+        ip_key: Optional[str] = None,
+    ) -> None:
         now = now_ms()
         row = self.get_peer(node_id)
         endpoints = list(row["endpoints_list"]) if row else []
@@ -2266,14 +2300,32 @@ class Store:
             if row is None:
                 self.conn.execute(
                     "INSERT INTO peers(node_id, endpoints, last_seen_ms, last_attempt_ms, "
-                    "fail_count, source, endpoint_trusted) VALUES(?,?,?,?,?,?,?)",
-                    (node_id, json.dumps(endpoints), now, now, 0, "handshake", trusted),
+                    "fail_count, source, endpoint_trusted, ip_key) "
+                    "VALUES(?,?,?,?,?,?,?,?)",
+                    (
+                        node_id,
+                        json.dumps(endpoints),
+                        now,
+                        now,
+                        0,
+                        "handshake",
+                        trusted,
+                        ip_key,
+                    ),
                 )
             else:
                 self.conn.execute(
                     "UPDATE peers SET endpoints=?, last_seen_ms=?, last_attempt_ms=?, "
-                    "fail_count=0, endpoint_trusted=? WHERE node_id=?",
-                    (json.dumps(endpoints), now, now, trusted, node_id),
+                    "fail_count=0, endpoint_trusted=?, ip_key=COALESCE(?, ip_key) "
+                    "WHERE node_id=?",
+                    (
+                        json.dumps(endpoints),
+                        now,
+                        now,
+                        trusted,
+                        ip_key,
+                        node_id,
+                    ),
                 )
 
     def record_peer_attempt(self, node_id: str) -> None:
@@ -3254,7 +3306,13 @@ class DchatNode:
         self._remember_peer_identity(node_id, conn.identity)
         endpoint = conn.endpoint or None
         # 入站端点来自对端自报的 listen_port，未经真实拨号验证，不写入可信节点表
-        self.store.mark_peer_seen(node_id, endpoint if conn.outbound else None)
+        self.store.mark_peer_seen(
+            node_id,
+            endpoint if conn.outbound else None,
+            self._ip_limit_key(conn.remote_ip)
+            if conn.outbound and conn.remote_ip
+            else None,
+        )
         # advertise 只作为候选：经过独立探测且身份匹配后才写入节点表。
         # 私网候选只接受同一私网范围内的邻居，避免被邻居借本机探测其他网段。
         allow_private = self._candidate_private_allowed(conn, conn.advertise)
@@ -4859,6 +4917,7 @@ class DchatNode:
         peers = []
         # 私网端点只发给同处私网的邻居，避免把内网地址泄露给公网节点
         allow_private = self._is_private_host(conn.remote_ip)
+        per_ip: dict[str, int] = {}
         for row in self.store.list_peers():
             node_id = row["node_id"]
             if node_id == self.node_id or node_id == conn.node_id:
@@ -4869,6 +4928,11 @@ class DchatNode:
                 continue
             endpoints = row["endpoints_list"]
             if not endpoints:
+                continue
+            # 同一台服务器最多占 MAX_PEERS_PER_IP 个广播名额，
+            # 避免一个 IP 用大量域名/公钥刷满别人的节点列表
+            ip_key = row.get("ip_key") or ""
+            if ip_key and per_ip.get(ip_key, 0) >= MAX_PEERS_PER_IP:
                 continue
             # 不把回环/链路本地等对别人无意义的地址扩散出去
             if not self._is_probeable_endpoint(
@@ -4882,6 +4946,8 @@ class DchatNode:
                     "last_seen_ms": row["last_seen_ms"],
                 }
             )
+            if ip_key:
+                per_ip[ip_key] = per_ip.get(ip_key, 0) + 1
             if len(peers) >= MAX_PEER_LIST:
                 break
         message = {
@@ -5080,16 +5146,23 @@ class DchatNode:
         path = parsed.path or "/dchat"
         return f"{(parsed.scheme or '').lower()}://{host}:{port}{path}"
 
-    async def _endpoint_allowed_async(self, endpoint: str, allow_private: bool) -> bool:
-        """对域名候选做异步 DNS 解析并校验全部解析结果，防止解析到回环/私网。"""
+    async def _endpoint_allowed_async(
+        self, endpoint: str, allow_private: bool
+    ) -> Optional[str]:
+        """校验候选地址并返回解析后的 IP 键；不允许连接时返回 None。
+
+        返回的 IP 键用于“同一服务器”判定；实际拨号仍然使用原域名。
+        """
         try:
             host = urlparse(endpoint).hostname or ""
         except ValueError:
-            return False
+            return None
         host = host.split("%", 1)[0]
         try:
             ip = ipaddress.ip_address(host)
-            return self._address_probe_allowed(ip, allow_private)
+            if not self._address_probe_allowed(ip, allow_private):
+                return None
+            return self._ip_limit_key(host)
         except ValueError:
             pass
         try:
@@ -5100,17 +5173,20 @@ class DchatNode:
                 timeout=PEER_VERIFY_TIMEOUT_SECONDS,
             )
         except (asyncio.TimeoutError, OSError):
-            return False
+            return None
         if not infos:
-            return False
+            return None
+        first_key = None
         for info in infos:
             try:
                 ip = ipaddress.ip_address(str(info[4][0]).split("%", 1)[0])
             except ValueError:
-                return False
+                return None
             if not self._address_probe_allowed(ip, allow_private):
-                return False
-        return True
+                return None
+            if first_key is None:
+                first_key = self._ip_limit_key(str(ip))
+        return first_key
 
     async def _open_pinned_socket(
         self,
@@ -5266,11 +5342,17 @@ class DchatNode:
         """探测一个候选地址；成功则补充进本机节点库。"""
         if self._is_peer_ignored(node_id):
             return
-        if not await self._endpoint_allowed_async(endpoint, allow_private):
+        ip_key = await self._endpoint_allowed_async(endpoint, allow_private)
+        if not ip_key:
             log.debug("候选地址解析到不可探测的网段，已丢弃：%s", endpoint)
             return
+        # 同一台服务器（同一解析后 IP）最多保留 MAX_PEERS_PER_IP 个节点，
+        # 避免一个 IP 用大量域名/公钥占满节点表和广播列表。
+        if self.store.count_peers_by_ip(ip_key) >= MAX_PEERS_PER_IP:
+            log.debug("同一 IP 已验证节点已达上限，丢弃候选：%s", endpoint)
+            return
         try:
-            await self._probe_endpoint(
+            remote_ip = await self._probe_endpoint(
                 endpoint,
                 expected_node_id=node_id,
                 timeout=PEER_VERIFY_TIMEOUT_SECONDS,
@@ -5279,8 +5361,19 @@ class DchatNode:
         except Exception as exc:
             log.debug("候选节点 %s 验证失败：%s", endpoint, exc)
             return
-        # 探测通过（真实握手 + 身份匹配）后才写入可信节点表
-        self.store.upsert_peer(node_id, endpoint, source="verified", trusted=True)
+        stored_key = self._ip_limit_key(remote_ip) if remote_ip else ip_key
+        # 探测是并发的，入库前再检查一次，避免同一 IP 在探测期间被其他候选占满
+        if self.store.count_peers_by_ip(stored_key) >= MAX_PEERS_PER_IP:
+            log.debug("同一 IP 已验证节点已达上限，丢弃候选：%s", endpoint)
+            return
+        # 探测通过（真实握手 + 身份匹配）后才写入可信节点表；端点仍保留域名
+        self.store.upsert_peer(
+            node_id,
+            endpoint,
+            source="verified",
+            trusted=True,
+            ip_key=stored_key,
+        )
         self.emit("peers_changed")
         self._schedule_peer_list_broadcast()
 
@@ -5290,7 +5383,7 @@ class DchatNode:
         expected_node_id: str,
         timeout: float,
         allow_private: bool = False,
-    ) -> None:
+    ) -> str:
         """临时连接候选地址完成 v3 握手并核对身份，随后立即关闭，不占用连接名额。"""
         # 先解析并固定到通过校验的 IP，再交给 websockets，避免二次解析被重绑定
         sock = await self._open_pinned_socket(endpoint, allow_private, timeout)
@@ -5313,6 +5406,7 @@ class DchatNode:
             )
             if conn.node_id != expected_node_id:
                 raise ProtocolError("候选节点身份与声明不一致")
+            return conn.remote_ip
         finally:
             with contextlib.suppress(BaseException):
                 await conn.close(1000, "probe done")
