@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+# FOC - Freedom Of Communication
+# Copyright (C) 2026 lyt20
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Licensed under GNU AGPL v3.0 or later; see LICENSE for the full text.
+
 """
 FOC 中继节点（单文件 Python 实现，Linux 版）
 
@@ -221,6 +226,7 @@ RATE_LIMIT_PER_SECOND = 120
 RATE_LIMIT_BYTES_PER_SECOND = 10 * 1024 * 1024  # 单连接每秒入站字节上限（留出整队刷新的余量）
 BAD_FRAME_WINDOW_SECONDS = 10.0      # 无效帧计数窗口
 BAD_FRAME_LIMIT = 30                 # 单连接窗口内无效帧上限，超过则断开
+FAKE_PACKET_MUTE_SECONDS = 30.0      # 收到伪造签名数据包后，静默丢弃该设备数据的时长（保持连接，不主动断开）
 HANDSHAKE_TIMEOUT_SECONDS = 10
 HANDSHAKE_POW_BITS = 18              # 拨号方 hello 的工作量证明难度（约 0.2 秒）
 HANDSHAKE_POW_MIN_BITS = 18          # 服务端接受的最低握手难度
@@ -270,6 +276,14 @@ class DchatError(Exception):
 
 class ProtocolError(DchatError):
     """协议或密码学校验失败。"""
+
+
+class FakePacketError(ProtocolError):
+    """信封或身份卡签名验证失败：数据包系伪造或被篡改。
+
+    与普通协议错误分开处理：触发方只被临时静默丢弃数据，不累计
+    bad_count、不主动断开连接。
+    """
 
 
 class Transport(Protocol):
@@ -878,7 +892,7 @@ def check_identity_record(record: Any) -> str:
         raise ProtocolError("身份卡过大")
     unsigned = {k: v for k, v in record.items() if k != "sig"}
     if not verify_blob(sign_pub, canonical(unsigned), sig):
-        raise ProtocolError("身份卡签名无效")
+        raise FakePacketError("身份卡签名无效")
     return node_id_from_sign_pub(sign_pub)
 
 
@@ -1560,7 +1574,7 @@ def open_envelope(
     from_id = check_identity_record(envelope["from"])
     unsigned = {k: v for k, v in envelope.items() if k != "sig"}
     if not verify_blob(envelope["from"]["sign_pub"], canonical(unsigned), envelope["sig"]):
-        raise ProtocolError("签名验证失败：发送者或内容可能被篡改")
+        raise FakePacketError("签名验证失败：发送者或内容可能被篡改")
     if envelope["to"] != self_id:
         raise ProtocolError("收件人不是本节点")
     ts_ms = envelope["ts_ms"]
@@ -1637,7 +1651,7 @@ def verify_envelope_public(envelope: Any) -> dict:
     from_id = check_identity_record(envelope["from"])
     unsigned = {k: v for k, v in envelope.items() if k != "sig"}
     if not verify_blob(envelope["from"]["sign_pub"], canonical(unsigned), envelope["sig"]):
-        raise ProtocolError("中继信封签名无效")
+        raise FakePacketError("中继信封签名无效")
     if not isinstance(envelope["ts_ms"], int):
         raise ProtocolError("中继时间戳无效")
     # 中继侧也做时间窗检查，避免旧信封在重启后被反复验签/转发
@@ -2837,6 +2851,7 @@ class DchatNode:
         self._dialing: set[str] = set()
         self._dropped_until: dict[str, float] = {}
         self._ignored_peers: dict[str, float] = {}
+        self._fake_muted_until: dict[str, float] = {}
         self._pending: dict[tuple[str, str], dict] = {}
         self._file_parts: dict[tuple[str, str], dict] = {}
         self._file_pending_bytes = 0
@@ -3672,6 +3687,10 @@ class DchatNode:
                     break
                 try:
                     await self._on_frame(conn, raw)
+                except FakePacketError as exc:
+                    # 伪造签名：只静默丢弃该设备后续数据，不累计 bad_count、不断开连接
+                    log.info("来自 %s 的伪造数据包：%s", short_node(conn.node_id), exc)
+                    self._mute_fake_sender(conn)
                 except ProtocolError as exc:
                     log.debug("拒绝来自 %s 的帧：%s", conn.node_id, exc)
                     conn.note_bad_frame()
@@ -3710,6 +3729,45 @@ class DchatNode:
                     alias=contact["alias"] if contact else None,
                 )
 
+    def _is_fake_muted(self, conn: PeerConn) -> bool:
+        """该设备是否处于伪造数据包的静默期；到期自动解除并从表中移除。"""
+        node_id = conn.node_id
+        if not node_id:
+            return False
+        until = self._fake_muted_until.get(node_id)
+        if until is None:
+            return False
+        if until <= time.monotonic():
+            self._fake_muted_until.pop(node_id, None)
+            return False
+        return True
+
+    def _mute_fake_sender(self, conn: PeerConn) -> None:
+        """记录伪造数据包的发送设备：静默期内丢弃它发来的所有帧，但不关闭连接。
+
+        按握手认证过的 conn.node_id 记录（伪造信封里的 from 不可信，且中继时
+        转发者未必是签发者）；同一节点的多条连接一起生效，重连后仍在剩余
+        时间内继续生效。
+        """
+        node_id = conn.node_id
+        if not node_id:
+            return
+        mono = time.monotonic()
+        self._fake_muted_until[node_id] = mono + FAKE_PACKET_MUTE_SECONDS
+        if len(self._fake_muted_until) > 2048:
+            for key in [
+                k for k, expire in self._fake_muted_until.items() if expire <= mono
+            ]:
+                self._fake_muted_until.pop(key, None)
+        if self._allow_reject_log(conn):
+            self.emit(
+                "warning",
+                message=(
+                    f"检测到伪造数据包，已临时屏蔽 {short_node(node_id)} "
+                    f"{int(FAKE_PACKET_MUTE_SECONDS)} 秒（保持连接，仅丢弃其数据）"
+                ),
+            )
+
     @staticmethod
     def _allow_reject_log(conn: PeerConn) -> bool:
         """限制单个连接触发 warning 事件的频率，避免远端刷屏/刷日志。"""
@@ -3725,6 +3783,9 @@ class DchatNode:
         return False
 
     async def _on_frame(self, conn: PeerConn, raw: Any) -> None:
+        # 伪造数据包触发的静默期：直接丢弃该设备所有帧，不解析、不计数、不断开
+        if self._is_fake_muted(conn):
+            return
         if isinstance(raw, (bytes, bytearray)):
             raise ProtocolError("不支持二进制帧")
         if len(raw) > MAX_FRAME_BYTES:
@@ -3776,6 +3837,9 @@ class DchatNode:
             return
         try:
             result = open_envelope(message, self.identity_file, self.node_id)
+        except FakePacketError:
+            # 伪造签名不写负缓存：否则第二台设备转发同一假包会被去重跳过而漏屏蔽
+            raise
         except ProtocolError:
             # 负缓存：同一份无效信封（过期、错收件人、坏签名）不再重复支付验签成本
             self._remember_relay_hash(digest)
@@ -4210,6 +4274,11 @@ class DchatNode:
         for message in items:
             try:
                 await self._consume_relay_item(conn, message)
+            except FakePacketError as exc:
+                # 中继条目里出现伪造签名：屏蔽该转发设备，本批次剩余条目不再处理
+                log.debug("丢弃中继条目（伪造签名）：%s", exc)
+                self._mute_fake_sender(conn)
+                break
             except ProtocolError as exc:
                 log.debug("丢弃中继条目：%s", exc)
                 conn.note_bad_frame()

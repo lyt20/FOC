@@ -1,0 +1,23 @@
+// FOC - Freedom Of Communication
+// Copyright (C) 2026 lyt20
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Licensed under GNU AGPL v3.0 or later; see LICENSE for the full text.
+
+pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+
+rootProject.name = "FOCAndroid"
+include ":app"

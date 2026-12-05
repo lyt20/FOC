@@ -1,0 +1,70 @@
+// FOC - Freedom Of Communication
+// Copyright (C) 2026 lyt20
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Licensed under GNU AGPL v3.0 or later; see LICENSE for the full text.
+
+plugins {
+    id "com.android.application"
+    id "org.jetbrains.kotlin.android"
+    id "com.chaquo.python"
+}
+
+android {
+    namespace "com.foc.android"
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "com.foc.android"
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName "1.0.0"
+
+        ndk {
+            abiFilters "arm64-v8a", "armeabi-v7a", "x86_64"
+        }
+
+        python {
+            version "3.11"
+            pip {
+                install "cryptography"
+                install "websockets"
+            }
+        }
+    }
+
+    buildFeatures {
+        aidl true
+        buildConfig true
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled true
+            proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
+        }
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
+}
+
+dependencies {
+    implementation "androidx.appcompat:appcompat:1.7.0"
+    implementation "androidx.core:core-ktx:1.13.1"
+    implementation "androidx.activity:activity-ktx:1.9.3"
+    // 二维码生成（身份卡）与扫码解析
+    implementation "com.google.zxing:core:3.5.3"
+}

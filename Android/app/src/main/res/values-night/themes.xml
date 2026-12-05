@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  FOC - Freedom Of Communication
+  Copyright (C) 2026 lyt20
+  SPDX-License-Identifier: AGPL-3.0-or-later
+  Licensed under GNU AGPL v3.0 or later; see LICENSE for the full text.
+-->
+
+<resources>
+    <style name="Theme.Foc" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="android:windowBackground">#0f1115</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+        <item name="android:colorAccent">#e8eaec</item>
+    </style>
+</resources>

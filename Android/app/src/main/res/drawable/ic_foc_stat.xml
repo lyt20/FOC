@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  FOC - Freedom Of Communication
+  Copyright (C) 2026 lyt20
+  SPDX-License-Identifier: AGPL-3.0-or-later
+  Licensed under GNU AGPL v3.0 or later; see LICENSE for the full text.
+-->
+
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#ffffff"
+        android:pathData="M7,5h10v2.4h-7.6v2.4h6.4v2.4h-6.4v6.8h-2.4z" />
+</vector>

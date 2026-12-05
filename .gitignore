@@ -1,0 +1,46 @@
+# ===== 绝对不要提交：真实用户数据、身份与私钥 =====
+FOCDATA/
+**/FOCDATA/
+identity.json
+transport.json
+config.json
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+foc.log
+*.log
+
+# ===== 签名密钥与本机环境 =====
+*.jks
+*.keystore
+*.p12
+*.pfx
+keystore.properties
+local.properties
+Android/local.properties
+
+# ===== 构建产物与二进制发布物 =====
+build/
+Android/app/build/
+Android/build/
+Android/.gradle/
+dist/
+Windows/dist/
+*.apk
+*.aab
+*.exe
+*.spec
+*.pyc
+*.pyo
+__pycache__/
+
+# ===== 本地工具链、备份、IDE =====
+.tooling/
+.backup/
+.workbuddy/
+.idea/
+.vscode/
+nuitka-crash-report.xml
+.DS_Store
+Thumbs.db

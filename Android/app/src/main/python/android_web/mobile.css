@@ -1,0 +1,1074 @@
+/*
+ * FOC - Freedom Of Communication
+ * Copyright (C) 2026 lyt20
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ * Licensed under GNU AGPL v3.0 or later; see LICENSE for the full text.
+ */
+
+/* FOC Android 移动端覆盖层
+ * 仅在 Android WebView 注入（body.foc-mobile），桌面端样式不受影响。
+ */
+
+body.foc-mobile {
+  height: 100dvh;
+  min-height: 100dvh;
+  overflow: hidden;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+  overscroll-behavior: none;
+}
+
+body.foc-mobile input,
+body.foc-mobile textarea,
+body.foc-mobile select {
+  font-size: 16px;
+}
+
+#focBottomNav {
+  display: none;
+}
+
+#focSettingsSheet,
+#focSheetMask {
+  display: none;
+}
+
+#focChatBack {
+  display: none;
+}
+
+@keyframes focChatIn {
+  from { opacity: .55; transform: translateX(16px); }
+  to { opacity: 1; transform: none; }
+}
+
+/* 返回主页：聊天页向右弹出，露出下方主页 */
+@keyframes focChatOut {
+  from { opacity: 1; transform: translateX(0); }
+  to { opacity: .55; transform: translateX(100%); }
+}
+
+@keyframes focCardIn {
+  from { opacity: 0; transform: translateY(-6px); }
+  to { opacity: 1; transform: none; }
+}
+
+/* 新消息气泡从底部轻微滑入 */
+@keyframes focMsgIn {
+  from { opacity: 0; transform: translateY(14px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+body.foc-mobile .row.foc-msg-in {
+  animation: focMsgIn .26s var(--ease);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  body.foc-mobile .row.foc-msg-in {
+    animation: none;
+  }
+}
+
+@media (max-width: 839px) {
+  body.foc-mobile {
+    padding-bottom: 0;
+  }
+
+  /* 移动端彻底移除顶栏：连接数在底部“节点”按钮旁，联网开关在节点页。 */
+  body.foc-mobile #topbar {
+    display: none !important;
+  }
+
+  body.foc-mobile #tbSync {
+    max-width: 110px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* 顶栏仅隐藏装饰类按钮；全局免打扰已移到搜索框旁，必须保持可见 */
+  body.foc-mobile #btnTheme,
+  body.foc-mobile #btnOfflineSettings,
+  body.foc-mobile #btnMyCard,
+  body.foc-mobile #winControls {
+    display: none !important;
+  }
+
+  body.foc-mobile #main {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    position: relative;
+    padding-bottom: 0;
+  }
+
+  body.foc-mobile #sidebar {
+    width: 100%;
+    flex: 1 1 100%;
+    border-right: none;
+    display: flex;
+    min-height: 0;
+  }
+
+  body.foc-mobile #chat {
+    display: none;
+    width: 100%;
+    flex: 1 1 100%;
+    background: var(--bg);
+  }
+
+  body.foc-mobile.chat-open #sidebar {
+    display: none;
+  }
+
+  body.foc-mobile.chat-open #chat {
+    display: flex;
+    animation: focChatIn .24s var(--ease);
+  }
+
+  body.foc-mobile.chat-open #topbar {
+    display: none;
+  }
+
+  body.foc-mobile.chat-open #focBottomNav {
+    display: none;
+  }
+
+  /* 关闭会话：主页先从后方出现，聊天页再向右滑出 */
+  body.foc-mobile.chat-closing #sidebar {
+    display: flex;
+  }
+
+  body.foc-mobile.chat-closing #main {
+    padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px));
+  }
+
+  body.foc-mobile.chat-closing #focBottomNav {
+    display: flex;
+  }
+
+  body.foc-mobile.chat-closing #chat {
+    display: flex;
+    position: absolute;
+    inset: 0;
+    z-index: 75;
+    pointer-events: none;
+    will-change: transform, opacity;
+    animation: focChatOut .3s cubic-bezier(.34, 1.56, .64, 1) forwards;
+  }
+
+  body.foc-mobile #chatHeader > div:not(.chat-avatar) {
+    min-width: 0;
+    flex: 1;
+  }
+
+  body.foc-mobile #chatHeader .spacer {
+    display: none;
+  }
+
+  body.foc-mobile #chatHeader .name,
+  body.foc-mobile #chatHeader .fp {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100%;
+  }
+
+  body.foc-mobile #focBottomNav {
+    display: flex;
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 70;
+    height: calc(56px + env(safe-area-inset-bottom, 0px));
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    background: var(--panel);
+    border-top: 1px solid var(--border);
+  }
+
+  body.foc-mobile #focBottomNav button {
+    flex: 1;
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    font-size: 11px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    padding: 6px 4px;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+    transition: color .18s var(--ease), transform .16s var(--ease);
+  }
+
+  body.foc-mobile #focBottomNav button:active {
+    transform: scale(.94);
+  }
+
+  body.foc-mobile #focBottomNav button svg {
+    width: 22px;
+    height: 22px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.7;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    transition: transform .18s var(--ease);
+  }
+
+  body.foc-mobile #focBottomNav button.active {
+    color: var(--accent);
+  }
+
+  body.foc-mobile #focBottomNav button.active svg {
+    transform: translateY(-1px) scale(1.06);
+  }
+
+  body.foc-mobile .foc-nav-badge {
+    display: inline-block;
+    min-width: 16px;
+    height: 16px;
+    padding: 0 4px;
+    margin-left: 2px;
+    border-radius: 8px;
+    background: var(--selected);
+    color: var(--text);
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 16px;
+    text-align: center;
+    vertical-align: 1px;
+    transition: background-color .2s var(--ease), color .2s var(--ease);
+  }
+
+  body.foc-mobile .foc-nav-badge.online {
+    background: var(--selected);
+    color: var(--text);
+  }
+
+  body.foc-mobile .foc-nav-badge.offline {
+    background: var(--panel2);
+    color: var(--muted);
+  }
+
+  body.foc-mobile .foc-nav-badge.unread {
+    background: var(--accent);
+    color: var(--accent-fg);
+  }
+
+  body.foc-mobile .foc-nav-badge[hidden] {
+    display: none;
+  }
+
+  body.foc-mobile:not(.chat-open) #main {
+    padding-bottom: calc(56px + env(safe-area-inset-bottom, 0px));
+  }
+
+  body.foc-mobile .tabs {
+    display: none;
+  }
+
+  body.foc-mobile .search-box {
+    padding: 7px 10px 3px;
+  }
+
+  body.foc-mobile .search-field input {
+    padding: 9px 12px 9px 32px;
+    font-size: 14px;
+  }
+
+  body.foc-mobile .addbtn {
+    width: 38px;
+    height: 38px;
+    flex-basis: 38px;
+  }
+
+  body.foc-mobile .add-box {
+    padding: 7px 10px;
+  }
+
+  body.foc-mobile .add-box input {
+    padding: 9px 12px;
+    font-size: 14px;
+  }
+
+  /* 节点页顶部：联网开关与连接数 */
+  body.foc-mobile #focNetCard {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin: 8px 10px 2px;
+    padding: 12px 14px;
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    background: var(--panel);
+    box-shadow: 0 4px 16px rgba(16, 24, 40, .08);
+    animation: focCardIn .2s var(--ease);
+  }
+
+  body.foc-mobile #focNetCard.show {
+    display: flex;
+  }
+
+  body.foc-mobile #focNetCard .foc-net-title {
+    font-size: 14px;
+    font-weight: 700;
+  }
+
+  body.foc-mobile #focNetCard .foc-net-sub {
+    margin-top: 2px;
+    color: var(--muted);
+    font-size: 11px;
+  }
+
+  body.foc-mobile #focNetCard .net-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 12px 4px 5px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--panel2);
+    color: var(--muted);
+    font-size: 12px;
+    cursor: pointer;
+    transition: color .22s var(--ease), border-color .22s var(--ease),
+      background-color .22s var(--ease);
+  }
+
+  body.foc-mobile #focNetCard .net-toggle.on {
+    color: var(--online);
+    border-color: var(--online);
+  }
+
+  body.foc-mobile #focNetCard .net-knob {
+    position: relative;
+    width: 28px;
+    height: 16px;
+    flex: 0 0 auto;
+    border-radius: 999px;
+    background: var(--border);
+    transition: background-color .22s var(--ease);
+  }
+
+  body.foc-mobile #focNetCard .net-knob::after {
+    content: '';
+    position: absolute;
+    left: 2px;
+    top: 2px;
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, .28);
+    transition: transform .22s cubic-bezier(.2, .8, .2, 1);
+  }
+
+  body.foc-mobile #focNetCard .net-toggle.on .net-knob {
+    background: var(--online);
+  }
+
+  body.foc-mobile #focNetCard .net-toggle.on .net-knob::after {
+    transform: translateX(12px);
+  }
+
+  body.foc-mobile .list {
+    padding: 4px 6px 12px;
+  }
+
+  body.foc-mobile .item {
+    padding: 10px 10px;
+    margin: 2px 0;
+    border-radius: 14px;
+    min-height: 60px;
+    gap: 12px;
+  }
+
+  body.foc-mobile .avatar {
+    width: 44px;
+    height: 44px;
+    flex-basis: 44px;
+    font-size: 16px;
+  }
+
+  body.foc-mobile .item .name {
+    font-size: 15px;
+  }
+
+  body.foc-mobile .item .sub {
+    font-size: 12px;
+  }
+
+  body.foc-mobile .item .badge {
+    font-size: 11px;
+    min-width: 20px;
+    padding: 2px 6px;
+  }
+
+  body.foc-mobile #welcome {
+    display: none !important;
+  }
+
+  body.foc-mobile #chatHeader {
+    margin: 0;
+    padding: 8px 10px;
+    border-radius: 0;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel);
+    position: sticky;
+    top: 0;
+    z-index: 5;
+    gap: 10px;
+    min-height: 56px;
+  }
+
+  body.foc-mobile #focChatBack {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 40px;
+    height: 40px;
+    flex: 0 0 40px;
+    border: none;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--text);
+    padding: 0;
+  }
+
+  body.foc-mobile #focChatBack svg {
+    width: 24px;
+    height: 24px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  body.foc-mobile #chatHeader .chat-avatar {
+    width: 40px;
+    height: 40px;
+    flex-basis: 40px;
+  }
+
+  body.foc-mobile #chatHeader .name {
+    font-size: 16px;
+  }
+
+  body.foc-mobile #chatHeader .fp {
+    font-size: 11px;
+  }
+
+  body.foc-mobile #bgShapes {
+    opacity: .72;
+  }
+
+  body.foc-mobile #messagesWrap::before,
+  body.foc-mobile #messagesWrap::after {
+    display: none;
+  }
+
+  body.foc-mobile:not(.chat-open) .item.active {
+    background: transparent;
+  }
+
+  body.foc-mobile:not(.chat-open) .item.active:hover {
+    background: var(--panel2);
+  }
+
+  body.foc-mobile #messages {
+    padding: 12px 10px 10px;
+    gap: 7px;
+    overscroll-behavior: contain;
+    scroll-behavior: auto;
+  }
+
+  body.foc-mobile .row {
+    max-width: 100%;
+  }
+
+  body.foc-mobile .bubble {
+    max-width: 82%;
+    padding: 8px 12px;
+    border-radius: 18px;
+    font-size: 15px;
+    line-height: 1.45;
+    word-break: break-word;
+  }
+
+  body.foc-mobile .filecard {
+    min-width: 180px;
+    max-width: 78vw;
+    padding: 10px 12px;
+    border-radius: 16px;
+  }
+
+  body.foc-mobile .filecard .imgthumb img {
+    max-width: 62vw;
+    max-height: 42dvh;
+  }
+
+  body.foc-mobile .filecard .vidthumb {
+    max-width: 78vw;
+    max-height: 42dvh;
+  }
+
+  body.foc-mobile .filecard .fsave {
+    display: inline-block;
+    margin: 6px 0 0 8px;
+    padding: 4px 10px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--panel2);
+    color: var(--text);
+    font-size: 11px;
+    line-height: 1.4;
+  }
+
+  body.foc-mobile .filecard .fsave:active {
+    transform: scale(.96);
+  }
+
+  body.foc-mobile .img-viewer-bar .foc-viewer-save {
+    margin-right: 6px;
+  }
+
+  body.foc-mobile .day {
+    font-size: 11px;
+    margin: 8px 0 4px;
+  }
+
+  body.foc-mobile #composer {
+    padding: 6px 8px;
+    gap: 4px;
+    background: var(--panel);
+    border-top: 1px solid var(--border);
+  }
+
+  body.foc-mobile #composer button.filebtn {
+    width: 40px;
+    height: 40px;
+    flex-basis: 40px;
+    min-width: 40px;
+  }
+
+  body.foc-mobile #composer button.sendbtn {
+    width: 40px;
+    height: 40px;
+    flex-basis: 40px;
+    min-width: 40px;
+  }
+
+  body.foc-mobile #composer .voice-hold {
+    min-height: 40px;
+    font-size: 15px;
+  }
+
+  body.foc-mobile #composer textarea {
+    min-height: 40px;
+    max-height: 120px;
+    padding: 10px 12px;
+    border: 0;
+    border-radius: 20px;
+    font-size: 16px;
+    line-height: 1.35;
+    resize: none;
+    -webkit-appearance: none;
+    appearance: none;
+    scrollbar-width: none;
+  }
+  /* 去掉输入框与发送键之间那条由 8px 滚动条形成的竖杠 */
+  body.foc-mobile #composer textarea::-webkit-scrollbar {
+    display: none;
+    width: 0;
+    height: 0;
+  }
+
+  /* 语音条 / 录音浮层：移动端尺寸与安全区适配 */
+  body.foc-mobile #composer button.voicebtn {
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+    touch-action: none;
+  }
+  body.foc-mobile .voice-bubble { gap: 8px; }
+  body.foc-mobile .voice-bubble .vb-play {
+    width: 30px;
+    height: 30px;
+    flex-basis: 30px;
+    min-width: 30px;
+  }
+  body.foc-mobile .voice-bubble .vb-sec { font-size: 12px; }
+  body.foc-mobile .voice-hud {
+    bottom: calc(88px + env(safe-area-inset-bottom, 0px));
+  }
+  body.foc-mobile .voice-hud .vh-inner {
+    min-width: 176px;
+    padding: 12px 18px 11px;
+    border-radius: 16px;
+  }
+  body.foc-mobile .voice-hud .vh-time { font-size: 17px; }
+
+  body.foc-mobile .composer-hint {
+    padding: 6px 12px;
+    font-size: 11px;
+    background: var(--panel);
+    border-top: 1px solid var(--border);
+  }
+
+  /* 保留 transform 过渡类以兼容旧逻辑；当前键盘位移由系统 adjustResize
+     逐帧驱动，JS 不再注入 translateY，避免与布局叠加造成闪烁。 */
+  body.foc-mobile #composer.foc-ime-ease,
+  body.foc-mobile #composerHint.foc-ime-ease {
+    transition: transform .24s var(--ease);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    body.foc-mobile #composer.foc-ime-ease,
+    body.foc-mobile #composerHint.foc-ime-ease {
+      transition: none;
+    }
+  }
+
+  body.foc-mobile .file-status {
+    margin: 0;
+    border-radius: 0;
+    padding: 6px 12px;
+    background: var(--panel);
+  }
+
+  body.foc-mobile .modal-mask {
+    align-items: flex-end;
+    justify-content: center;
+    padding: 0;
+    z-index: 110;
+    background: rgba(0, 0, 0, .45);
+  }
+
+  body.foc-mobile #mask {
+    z-index: 94;
+  }
+
+  body.foc-mobile #drawer {
+    z-index: 95;
+  }
+
+  body.foc-mobile #msgMenu {
+    z-index: 105;
+  }
+
+  body.foc-mobile .emoji-popover {
+    z-index: 90;
+  }
+
+  body.foc-mobile .img-viewer {
+    z-index: 115;
+  }
+
+  body.foc-mobile #toast {
+    z-index: 120;
+    /* 基础样式有 top:64px，下面又设了 bottom，容器会被拉伸成近全屏高；
+       点击必须穿透，否则胶囊提示显示期间会挡住右侧的按钮 */
+    pointer-events: none;
+  }
+
+  body.foc-mobile .modal-box {
+    width: 100% !important;
+    max-width: 100%;
+    max-height: 88dvh;
+    border-radius: 22px 22px 0 0;
+    padding: 20px 18px calc(18px + env(safe-area-inset-bottom, 0px));
+    overflow-y: auto;
+    box-shadow: 0 -12px 36px rgba(0, 0, 0, .28);
+    transform: translateY(28px) scale(1);
+    transform-origin: center bottom;
+    transition: transform .26s var(--ease), opacity .2s var(--ease);
+  }
+
+  body.foc-mobile .modal-mask.open .modal-box {
+    transform: translateY(0) scale(1);
+  }
+
+  body.foc-mobile .modal-box.modal-large {
+    height: 88dvh;
+    transform: translateY(28px) scale(1);
+  }
+
+  body.foc-mobile .modal-mask.open .modal-box.modal-large {
+    transform: translateY(0) scale(1);
+  }
+
+  body.foc-mobile .modal-box h3 {
+    font-size: 18px;
+    margin: 2px 0 12px;
+  }
+
+  body.foc-mobile .modal-box .close {
+    width: 40px;
+    height: 40px;
+    top: 8px;
+    right: 8px;
+  }
+
+  body.foc-mobile #drawer {
+    left: 0;
+    right: 0;
+    top: auto;
+    bottom: 0;
+    width: 100%;
+    height: auto;
+    max-height: 86dvh;
+    border-radius: 22px 22px 0 0;
+    padding: 22px 18px calc(18px + env(safe-area-inset-bottom, 0px));
+    transform: translateY(100%);
+    overflow-y: auto;
+    box-shadow: 0 -12px 36px rgba(0, 0, 0, .28);
+    transition: transform .26s var(--ease), box-shadow .26s var(--ease);
+  }
+
+  body.foc-mobile #drawer.open {
+    transform: translateY(0);
+  }
+
+  body.foc-mobile #drawer .close {
+    width: 40px;
+    height: 40px;
+    top: 8px;
+    right: 8px;
+  }
+
+  body.foc-mobile #msgMenu {
+    left: 10px !important;
+    right: 10px;
+    top: auto !important;
+    bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+    width: auto;
+    min-width: 0;
+    padding: 8px;
+    border-radius: 18px;
+    box-shadow: 0 -10px 36px rgba(0, 0, 0, .3);
+  }
+
+  body.foc-mobile .msg-menu-item {
+    min-height: 46px;
+    padding: 10px 12px;
+    font-size: 14px;
+  }
+
+  body.foc-mobile #emojiPopover {
+    left: 8px;
+    right: 8px;
+    bottom: calc(64px + env(safe-area-inset-bottom, 0px));
+    width: auto;
+    max-height: 48dvh;
+    border-radius: 18px;
+  }
+
+  body.foc-mobile .emoji-popover-grid {
+    grid-template-columns: repeat(auto-fill, minmax(46px, 1fr));
+  }
+
+  body.foc-mobile .img-viewer img {
+    max-width: 100vw;
+    max-height: 78dvh;
+    border-radius: 0;
+  }
+
+  body.foc-mobile .img-viewer-bar {
+    max-width: 100vw;
+    padding: 10px 14px calc(10px + env(safe-area-inset-bottom, 0px));
+  }
+
+  body.foc-mobile #toast {
+    bottom: calc(72px + env(safe-area-inset-bottom, 0px));
+    max-width: calc(100vw - 32px);
+  }
+
+  body.foc-mobile.chat-open #toast {
+    bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  }
+
+  body.foc-mobile .kv {
+    font-size: 13px;
+  }
+
+  body.foc-mobile .row2 {
+    gap: 8px;
+  }
+
+  body.foc-mobile .row2 input,
+  body.foc-mobile .row2 select {
+    min-height: 42px;
+  }
+
+  body.foc-mobile .row2 button,
+  body.foc-mobile .ghostbtn,
+  body.foc-mobile .danger-btn {
+    min-height: 42px;
+    font-size: 14px;
+  }
+
+  body.foc-mobile .sync-main {
+    min-width: 0;
+  }
+
+  body.foc-mobile #focSettingsSheet {
+    display: block;
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    top: auto;
+    z-index: 100;
+    background: var(--panel);
+    color: var(--text);
+    border-radius: 22px 22px 0 0;
+    padding: 18px 16px calc(18px + env(safe-area-inset-bottom, 0px));
+    max-height: 86dvh;
+    overflow-y: auto;
+    box-shadow: 0 -14px 40px rgba(0, 0, 0, .32);
+    visibility: hidden;
+    pointer-events: none;
+    transform: translateY(100%);
+    transition: transform .26s var(--ease), visibility .26s var(--ease);
+  }
+
+  body.foc-mobile #focSettingsSheet.open {
+    visibility: visible;
+    pointer-events: auto;
+    transform: translateY(0);
+  }
+
+  body.foc-mobile #focSheetMask {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 99;
+    background: rgba(0, 0, 0, .38);
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+    transition: opacity .22s var(--ease), visibility .22s var(--ease);
+  }
+
+  body.foc-mobile #focSheetMask.open {
+    opacity: 1;
+    visibility: visible;
+    pointer-events: auto;
+  }
+
+  body.foc-mobile .foc-sheet-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 14px;
+  }
+
+  body.foc-mobile .foc-sheet-head h3 {
+    margin: 0;
+    font-size: 19px;
+  }
+
+  body.foc-mobile .foc-sheet-close {
+    width: 40px;
+    height: 40px;
+    border: none;
+    border-radius: 50%;
+    background: var(--panel2);
+    color: var(--text);
+    font-size: 20px;
+  }
+
+  body.foc-mobile .foc-sheet-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  body.foc-mobile .foc-sheet-btn {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 56px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    background: var(--panel2);
+    color: var(--text);
+    font-size: 14px;
+    text-align: left;
+  }
+
+  body.foc-mobile .foc-sheet-btn svg {
+    width: 22px;
+    height: 22px;
+    flex: 0 0 22px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.7;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  body.foc-mobile .foc-sheet-btn.danger {
+    color: var(--err);
+  }
+
+  body.foc-mobile .foc-sheet-note {
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.5;
+    margin-top: 14px;
+  }
+}
+
+/* 平板/折叠屏展开：保留桌面双栏，只做触控放大 */
+@media (min-width: 840px) {
+  body.foc-mobile #sidebar {
+    width: 320px;
+    flex-basis: 320px;
+  }
+
+  body.foc-mobile .item {
+    min-height: 60px;
+  }
+
+  body.foc-mobile #focBottomNav {
+    display: none;
+  }
+
+  body.foc-mobile #focNetCard {
+    display: none !important;
+  }
+
+  body.foc-mobile #chat {
+    display: flex;
+  }
+}
+
+/* 全局免打扰：搜索框旁的铃铛图标，斜杠划掉 = 已静音，与加好友/建群按钮并列 */
+body.foc-mobile .search-box #btnMuteAll {
+  width: 38px;
+  height: 38px;
+  flex-basis: 38px;
+  min-width: 38px;
+}
+body.foc-mobile .search-box #btnMuteAll svg { width: 19px; height: 19px; }
+body.foc-mobile #focCardQrBtn { margin-top: 10px; }
+
+/* 视频缩略图：不再内联播放，点击进入全屏播放器 */
+body.foc-mobile .foc-video-wrap {
+  position: relative;
+  display: block;
+  max-width: 320px;
+}
+body.foc-mobile .foc-video-wrap .vidthumb { width: 100%; max-width: none; }
+body.foc-mobile .foc-video-cover {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, .22);
+  cursor: pointer;
+}
+body.foc-mobile .foc-video-play {
+  width: 46px;
+  height: 46px;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, .5);
+  color: #fff;
+  font-size: 18px;
+  line-height: 46px;
+  text-align: center;
+  padding-left: 3px;
+}
+
+/* 全屏媒体播放器 / 查看器（黑底铺满，替代居中弹窗小窗口）。
+   常驻 flex 布局，用 opacity/transform/visibility 做平滑淡入淡出，避免 display 切换无法过渡 */
+body.foc-mobile #focMediaViewer {
+  display: flex;
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  background: #000;
+  flex-direction: column;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: scale(.96);
+  transition: opacity .24s ease,
+              transform .3s cubic-bezier(.2, .8, .2, 1),
+              visibility .24s;
+}
+body.foc-mobile #focMediaViewer.open {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: scale(1);
+}
+body.foc-mobile #focMediaViewer.open .foc-media-img,
+body.foc-mobile #focMediaViewer.open .foc-media-video {
+  animation: focMediaEnter .32s cubic-bezier(.2, .8, .2, 1) both;
+}
+@keyframes focMediaEnter {
+  from { opacity: 0; transform: scale(.9); }
+  to { opacity: 1; transform: scale(1); }
+}
+@media (prefers-reduced-motion: reduce) {
+  body.foc-mobile #focMediaViewer { transition: none; transform: none; }
+  body.foc-mobile #focMediaViewer.open .foc-media-img,
+  body.foc-mobile #focMediaViewer.open .foc-media-video { animation: none; }
+}
+body.foc-mobile .foc-media-bar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: max(12px, env(safe-area-inset-top)) 14px 12px;
+  color: #fff;
+}
+body.foc-mobile .foc-media-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+body.foc-mobile .foc-media-close,
+body.foc-mobile .foc-media-save {
+  flex: 0 0 auto;
+  min-width: 44px;
+  height: 36px;
+  padding: 0 12px;
+  border: 1px solid rgba(255, 255, 255, .28);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, .12);
+  color: #fff;
+  font-size: 13px;
+  cursor: pointer;
+}
+body.foc-mobile .foc-media-close { font-size: 20px; line-height: 1; }
+body.foc-mobile .foc-media-stage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+body.foc-mobile .foc-media-img,
+body.foc-mobile .foc-media-video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  max-width: 100vw;
+  max-height: 100%;
+  object-fit: contain;
+  background: #000;
+}
+body.foc-mobile.foc-media-open #focBottomNav { display: none !important; }

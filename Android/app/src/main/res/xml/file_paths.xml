@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  FOC - Freedom Of Communication
+  Copyright (C) 2026 lyt20
+  SPDX-License-Identifier: AGPL-3.0-or-later
+  Licensed under GNU AGPL v3.0 or later; see LICENSE for the full text.
+-->
+
+<paths>
+    <cache-path name="cache" path="." />
+    <files-path name="files" path="." />
+    <external-cache-path name="external_cache" path="." />
+</paths>

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  FOC - Freedom Of Communication
+  Copyright (C) 2026 lyt20
+  SPDX-License-Identifier: AGPL-3.0-or-later
+  Licensed under GNU AGPL v3.0 or later; see LICENSE for the full text.
+-->
+
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+</network-security-config>

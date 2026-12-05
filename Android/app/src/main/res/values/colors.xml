@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  FOC - Freedom Of Communication
+  Copyright (C) 2026 lyt20
+  SPDX-License-Identifier: AGPL-3.0-or-later
+  Licensed under GNU AGPL v3.0 or later; see LICENSE for the full text.
+-->
+
+<resources>
+    <color name="foc_bg">#f4f4f5</color>
+    <color name="foc_panel">#ffffff</color>
+    <color name="foc_text">#1a1c1f</color>
+    <color name="foc_muted">#666b70</color>
+    <color name="foc_accent">#1f2328</color>
+    <color name="foc_online">#0e7c4a</color>
+    <color name="ic_launcher_background">#1f2328</color>
+</resources>

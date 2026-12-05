@@ -1,0 +1,78 @@
+FOC - Third-Party Notices
+=========================
+
+本项目自身代码按仓库根目录的 LICENSE 授权：
+GNU Affero General Public License v3.0 或任何更新版本
+（SPDX: AGPL-3.0-or-later）。
+Copyright (C) 2026 lyt20
+
+下列第三方组件**不受 AGPL 约束**，仍按各自原始许可证授权；其版权归各自权利人
+所有。AGPL 只覆盖本项目自行编写的代码，打包或链接不会改变第三方组件的原许可。
+使用、修改或分发本项目时，请遵守这些组件各自的条款（多数要求保留版权声明与
+许可证文本）。
+
+Python / 桌面端与中继节点
+-------------------------
+- cryptography        https://cryptography.io/            Apache-2.0 OR BSD-3-Clause
+- websockets          https://websockets.readthedocs.io/  BSD-3-Clause
+- prompt_toolkit      https://github.com/prompt-toolkit/python-prompt-toolkit  BSD-3-Clause
+- cffi                https://cffi.readthedocs.io/        MIT（cryptography 的间接依赖）
+- Nuitka（可选打包工具）https://nuitka.net/              Apache-2.0
+
+Android 端
+----------
+- AndroidX appcompat / core-ktx / activity-ktx  https://developer.android.com/jetpack/androidx  Apache-2.0
+- ZXing core (com.google.zxing:core:3.5.3)     https://github.com/zxing/zxing            Apache-2.0
+- Kotlin / Kotlin Gradle Plugin                https://kotlinlang.org/                    Apache-2.0
+- Android Gradle Plugin                        https://developer.android.com/studio     Apache-2.0
+- Gradle (gradle-wrapper.jar)                  https://gradle.org/                       Apache-2.0
+- Chaquopy (com.chaquo.python:gradle:16.1.0)  https://github.com/chaquo/chaquopy      MIT License
+                                                                                       （插件与运行时均为 MIT）
+- Python 3.11 运行时（随 Chaquopy 分发）        https://www.python.org/                  PSF License
+
+兼容性结论
+----------
+- Chaquopy 自 **12.0.1（2022-07-24）起以 MIT 许可证开源**，官方已移除此前全部
+  许可限制；本项目使用 16.1.0，属于开源版本，Gradle 插件与运行时同为 MIT。
+  MIT 与 AGPL **兼容**：无需购买商业授权，无需把 Chaquopy 改为 AGPL，
+  也不构成 AGPL 第 13 条下的障碍。
+- Apache-2.0、BSD-3-Clause、MIT、PSF License 均与 AGPL 兼容；AGPL 第 13 条
+  亦明确允许与 GPLv3 授权的作品组合。
+- MIT 要求分发包含该组件的产品时保留版权声明与许可文本，故全文附于本文件末尾。
+- Chaquopy 运行时另含 CPython 3.11（PSF License）、OpenSSL、libffi、SQLite 等
+  组件，按其各自许可授权；完整清单见 Chaquopy 发行包。
+
+分发提示
+--------
+发布 APK 或其它二进制包时，请把本 NOTICE 与 LICENSE 一并随包提供，
+以同时满足 AGPL 与 MIT 的声明保留要求。
+
+以上版本号以各端构建配置为准（桌面端见源码内依赖说明，Android 端见
+Android/app/build.gradle 与 Android/build.gradle）。若你更换或新增依赖，
+请同步更新本文件。
+
+=====================================================================
+Chaquopy MIT License 全文
+=====================================================================
+
+MIT License
+
+Copyright (c) 2017-2025 Chaquo Ltd and contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

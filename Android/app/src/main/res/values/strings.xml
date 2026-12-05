@@ -1,0 +1,37 @@
+<!--
+  FOC - Freedom Of Communication
+  Copyright (C) 2026 lyt20
+  SPDX-License-Identifier: AGPL-3.0-or-later
+  Licensed under GNU AGPL v3.0 or later; see LICENSE for the full text.
+-->
+
+<resources>
+    <string name="app_name">FOC</string>
+    <string name="app_full_name">Freedom Of Communication</string>
+    <string name="unlock_title">解锁 FOC</string>
+    <string name="unlock_hint">身份密码</string>
+    <string name="unlock_button">解锁</string>
+    <string name="create_title">创建 FOC 身份</string>
+    <string name="create_hint">设置身份密码（至少 8 位）</string>
+    <string name="create_confirm_hint">再次输入密码</string>
+    <string name="create_button">创建身份</string>
+    <string name="password_too_short">密码至少 8 位</string>
+    <string name="password_mismatch">两次输入的密码不一致</string>
+    <string name="unlock_failed">解锁失败</string>
+    <string name="creating_identity">正在创建身份…</string>
+    <string name="unlocking">正在解锁…</string>
+    <string name="service_channel">FOC 后台服务</string>
+    <string name="message_channel">消息通知</string>
+    <string name="sync_channel">同步与传输</string>
+    <string name="error_channel">错误与提醒</string>
+    <string name="service_starting">FOC 正在启动…</string>
+    <string name="service_running">FOC 正在运行</string>
+    <string name="service_locked">FOC 已锁定，点击解锁</string>
+    <string name="service_offline">FOC 离线</string>
+    <string name="action_open">打开</string>
+    <string name="action_lock">锁定</string>
+    <string name="action_pause">暂停联网</string>
+    <string name="action_resume">恢复联网</string>
+    <string name="notification_permission_hint">需要通知权限才能在后台接收消息提醒</string>
+    <string name="battery_hint">为了在后台保持在线，请允许 FOC 忽略电池优化</string>
+</resources>
