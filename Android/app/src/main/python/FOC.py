@@ -35,13 +35,13 @@ FOC - Freedom Of Communication（去中心化即时通讯，单文件 Python 实
   pip install websockets cryptography prompt_toolkit
 
 用法：
-  python dchat.py                 # 直接运行：自动使用当前目录的 FOCDATA（不存在则初始化）
-  python dchat.py init
-  python dchat.py id
-  python dchat.py start --listen 0.0.0.0:8765            # 同时启动 CLI 与 Web 界面
-  python dchat.py start --web --web-listen 0.0.0.0:8780  # 仅 Web 界面（不进入 CLI）
-  python dchat.py start --listen "[::]:8765"             # IPv6 + IPv4 双栈监听
-  python dchat.py start --advertise ws://example.com:8765/dchat   # 用域名对外公布
+  python FOC.py                 # 直接运行：自动使用当前目录的 FOCDATA（不存在则初始化）
+  python FOC.py init
+  python FOC.py id
+  python FOC.py start --listen 0.0.0.0:8765            # 同时启动 CLI 与 Web 界面
+  python FOC.py start --web --web-listen 0.0.0.0:8780  # 仅 Web 界面（不进入 CLI）
+  python FOC.py start --listen "[::]:8765"             # IPv6 + IPv4 双栈监听
+  python FOC.py start --advertise ws://example.com:8765/dchat   # 用域名对外公布
 
 密码说明：
   - 首次运行会要求设置身份密码，之后每次启动都需要输入密码解锁私钥。
@@ -58,7 +58,7 @@ FOC - Freedom Of Communication（去中心化即时通讯，单文件 Python 实
   - 监听 :: 时会同时绑定 IPv4，避免 Windows 上 v6only 导致 IPv4 不可达
 
 打包（Nuitka）：
-  python -m nuitka --onefile --console dchat.py
+  python -m nuitka --onefile --console FOC.py
 
 预留扩展：
   - 内容类型通过 DchatNode.register_content_handler 注册（图片等）
@@ -20845,7 +20845,7 @@ def cmd_init(args: argparse.Namespace, data_dir: Path) -> int:
     print(f"指纹:    {format_fingerprint(fingerprint)}")
     print(f"私钥文件: {identity_path}")
     print(style("私钥已加密保存。请备份 identity.json 并牢记密码：丢失密码将无法恢复身份。", "33"))
-    print("下一步: python dchat.py start")
+    print("下一步: python FOC.py start")
     return 0
 
 
@@ -20954,7 +20954,7 @@ def cmd_verify(args: argparse.Namespace, data_dir: Path) -> int:
         else:
             print(f"状态: {'已核对' if contact['verified'] else '未核对'}")
             print(
-                f"确认无误后执行：python dchat.py verify {contact['node_id']} "
+                f"确认无误后执行：python FOC.py verify {contact['node_id']} "
                 f"--fingerprint {format_fingerprint(actual)}"
             )
     finally:

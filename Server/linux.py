@@ -26,13 +26,13 @@ FOC 中继节点（单文件 Python 实现，Linux 版）
   python3 -m pip install websockets cryptography
 
 用法：
-  chmod +x dchat_linux.py
-  python3 dchat_linux.py          # 直接运行：自动使用当前目录的 FOCDATA（不存在则初始化）
-  python3 dchat_linux.py init
-  python3 dchat_linux.py id
-  python3 dchat_linux.py start --listen 0.0.0.0:8765            # 启动中继节点
-  python3 dchat_linux.py start --listen "[::]:8765"             # IPv6 + IPv4 双栈监听
-  python3 dchat_linux.py start --advertise ws://example.com:8765/dchat   # 用域名对外公布
+  chmod +x Server/linux.py
+  python3 Server/linux.py          # 直接运行：自动使用当前目录的 FOCDATA（不存在则初始化）
+  python3 Server/linux.py init
+  python3 Server/linux.py id
+  python3 Server/linux.py start --listen 0.0.0.0:8765            # 启动中继节点
+  python3 Server/linux.py start --listen "[::]:8765"             # IPv6 + IPv4 双栈监听
+  python3 Server/linux.py start --advertise ws://example.com:8765/dchat   # 用域名对外公布
 
 密码说明：
   - 首次运行会要求设置身份密码，之后每次启动都需要输入密码解锁私钥。
@@ -51,10 +51,10 @@ FOC 中继节点（单文件 Python 实现，Linux 版）
 打包（Linux / Nuitka）：
   python3 -m pip install nuitka
   # 需要 gcc、patchelf 等构建工具
-  python3 -m nuitka --onefile --console --output-filename=dchat-linux dchat_linux.py
+  python3 -m nuitka --onefile --console --output-filename=dchat-linux Server/linux.py
 
 说明：
-  - 本文件是 dchat.py 的 Linux 发布副本，协议、数据目录与消息格式完全一致
+  - 本文件是中继节点的 Linux 单文件实现，与客户端共享协议、数据目录与消息格式
 
 预留扩展：
   - 内容类型通过 DchatNode.register_content_handler 注册（图片等）
@@ -6053,7 +6053,7 @@ def cmd_init(args: argparse.Namespace, data_dir: Path) -> int:
     print(f"指纹:    {format_fingerprint(fingerprint)}")
     print(f"私钥文件: {identity_path}")
     print(style("私钥已加密保存。请备份 identity.json 并牢记密码：丢失密码将无法恢复身份。", "33"))
-    print("下一步: python3 dchat_linux.py start")
+    print("下一步: python3 Server/linux.py start")
     return 0
 
 
