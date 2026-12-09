@@ -9550,6 +9550,7 @@ class DchatNode:
         self.emit(
             "notice",
             message=f"已断开继续转发他人数据的节点 {short_node(node_id)}",
+            silent=True,  # 仅日志/CLI 可见，不弹软件内气泡
         )
         await conn.close(4005, "relay not allowed")
 
@@ -14188,7 +14189,8 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
           if (isGroup && it.pending) promptGroupInvite(it);
           else openChat(it.node_id);
         }
-        else { toast('节点 '+short(it.node_id)+(it.online?' 在线':' 离线')); }
+        // 节点在线/离线气泡已按需求隐藏
+        else { /* toast('节点 '+short(it.node_id)+(it.online?' 在线':' 离线')); */ }
       };
     });
     // 移除已不在列表中的节点
@@ -15885,7 +15887,7 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
     var btn = $('addPeerBtn'); btn.disabled = true;
     apiPost('/api/peers', {endpoint: ep}).then(function(r){
       btn.disabled = false;
-      if (r.ok){ $('addPeerInput').value=''; toast('已连接 '+short(r.data.node_id)); refreshAll(); }
+      if (r.ok){ $('addPeerInput').value=''; /* “已连接”气泡已按需求隐藏 */ refreshAll(); }
       else toast(r.error||'连接失败', true);
     });
   }
@@ -16085,7 +16087,8 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
     }
     if (ev.kind === 'offline_sync_progress'){ setSyncProgress(ev.tasks); return; }
     if (ev.kind === 'offline_sync'){
-      if (ev.phase === 'error' && ev.notify && ev.error){ toast('离线同步失败：' + ev.error, true); }
+      // 离线同步失败气泡已按需求隐藏（同步面板仍会刷新状态）
+      // if (ev.phase === 'error' && ev.notify && ev.error){ toast('离线同步失败：' + ev.error, true); }
       if ($('offlineModal').classList.contains('open')){ loadOfflineStatus(); }
       if ($('syncStatusModal').classList.contains('open')){ loadSyncStatus(); }
       return;
@@ -16116,7 +16119,8 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
           ? ev.unread
           : ((unread[ev.node_id]||0)+1);
         refreshTitle();
-        if (!ev.muted && !notifyMuted) toast('新消息：'+(ev.alias||short(ev.node_id)));
+        // 新消息气泡已按需求隐藏（未读数与标题仍会更新）
+        // if (!ev.muted && !notifyMuted) toast('新消息：'+(ev.alias||short(ev.node_id)));
       }
       // 列表预览就地更新，避免每条消息都全量拉 /api/contacts 或 /api/groups2
       if (ev.group_id){
@@ -16198,7 +16202,10 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
         || ev.kind === 'notify_settings'){
       refreshAll(); return;
     }
-    if (ev.kind === 'notice'){ toast(ev.message || '提示'); return; }
+    if (ev.kind === 'notice'){
+      if (!ev.silent) toast(ev.message || '提示');
+      return;
+    }
     if (ev.kind === 'unsupported'){ toast('收到不支持的内容类型：'+(ev.content_type||''), true); return; }
     if (ev.kind === 'warning'){ toast(ev.message||'警告', true); return; }
   }
