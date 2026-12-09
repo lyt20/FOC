@@ -145,9 +145,7 @@
     mediaScrollGuardUntil = Date.now() + 600;
     v.classList.add('open');
     document.body.classList.add('foc-media-open');
-    if (android && android.setChromeDim){
-      try { android.setChromeDim(true); } catch (_) {}
-    }
+    syncChromeDim();
   }
 
   function closeMediaViewer(){
@@ -698,6 +696,40 @@
     box.scrollTop = box.scrollHeight;
   }
 
+  // 键盘动画期间逐帧贴底：消息列表随输入框一起平滑上移，而不是最后瞬跳
+  var keyboardFollowRaf = 0;
+  var keyboardFollowUntil = 0;
+  var keyboardFollowSettleAt = 0;
+  var keyboardFollowHeight = 0;
+  function keyboardFollowStep() {
+    keyboardFollowRaf = 0;
+    var box = $('messages');
+    if (!box || !document.body.classList.contains('chat-open') || !chatStickBottom) return;
+    var viewport = window.visualViewport;
+    var height = viewport ? viewport.height : window.innerHeight;
+    var target = box.scrollHeight - box.clientHeight;
+    if (Math.abs(box.scrollTop - target) > 0.5) box.scrollTop = target;
+    var now = Date.now();
+    if (height !== keyboardFollowHeight) {
+      keyboardFollowHeight = height;
+      keyboardFollowSettleAt = now + 120;
+    }
+    if (now < keyboardFollowUntil || now < keyboardFollowSettleAt) {
+      keyboardFollowRaf = requestAnimationFrame(keyboardFollowStep);
+    }
+  }
+  function startKeyboardFollow(duration) {
+    if (keyboardFollowRaf) cancelAnimationFrame(keyboardFollowRaf);
+    keyboardFollowRaf = 0;
+    keyboardFollowUntil = Date.now() + (duration || 700);
+    var viewport = window.visualViewport;
+    keyboardFollowHeight = viewport ? viewport.height : window.innerHeight;
+    keyboardFollowSettleAt = Date.now() + 120;
+    if ($('messages') && document.body.classList.contains('chat-open') && chatStickBottom) {
+      keyboardFollowRaf = requestAnimationFrame(keyboardFollowStep);
+    }
+  }
+
   // 平滑滚动到底部：新消息/图片高度变化时跟着向上滚动，而不是瞬间跳到底
   function animateChatScrollToBottom(box, duration) {
     if (!box) return;
@@ -757,17 +789,14 @@
     var height = viewport ? viewport.height : window.innerHeight;
     var delta = lastViewportHeight ? lastViewportHeight - height : 0;
     lastViewportHeight = height;
-    if (Math.abs(delta) < 20) return;
+    if (Math.abs(delta) < 1) return;
     // 输入法弹起/收起：聊天框平滑提起/落下，而不是瞬间跳变
     easeKeyboardShift(delta);
     var box = $('messages');
     if (!box || !document.body.classList.contains('chat-open')) return;
     if (!chatStickBottom) return;
-    requestAnimationFrame(function () {
-      requestAnimationFrame(function () {
-        scrollChatToBottom(box);
-      });
-    });
+    // 每个 IME 帧都续期逐帧贴底，让聊天记录跟着输入框连续移动
+    startKeyboardFollow(600);
   }
 
   function hookKeyboardScroll() {
@@ -840,13 +869,12 @@
     var input = $('input');
     if (input && !input.__focKeyboardHooked) {
       input.addEventListener('focus', function () {
-        // 若原本就在底部附近，键盘弹出后保持最新消息可见
+        // 若原本就在底部附近，键盘弹出后逐帧跟随输入框上移
         chatStickBottom = isChatNearBottom(box, 220);
-        setTimeout(function () { if (chatStickBottom) scrollChatToBottom(box); }, 260);
-        setTimeout(function () { if (chatStickBottom) scrollChatToBottom(box); }, 480);
+        startKeyboardFollow(900);
       });
       input.addEventListener('blur', function () {
-        setTimeout(function () { if (chatStickBottom) scrollChatToBottom(box); }, 200);
+        startKeyboardFollow(500);
       });
       input.__focKeyboardHooked = true;
     }
@@ -1105,14 +1133,22 @@
 
   // 弹窗/抽屉/图片查看器打开时，同步压暗系统状态栏与导航栏区域
   var chromeDimmed = false;
+  var chromeMediaOpen = false;
 
   function syncChromeDim() {
-    if (!android || !android.setChromeDim) return;
-    var dimmed = false;
+    if (!android) return;
     var viewer = $('imgViewer');
-    if (viewer && viewer.classList.contains('open')) dimmed = true;
     var media = $('focMediaViewer');
-    if (media && media.classList.contains('open')) dimmed = true;
+    var mediaOpen = !!((viewer && viewer.classList.contains('open')) ||
+                       (media && media.classList.contains('open')));
+    if (mediaOpen !== chromeMediaOpen) {
+      chromeMediaOpen = mediaOpen;
+      if (android.setChromeMedia) {
+        try { android.setChromeMedia(mediaOpen); } catch (_) {}
+      }
+    }
+    if (!android.setChromeDim) return;
+    var dimmed = mediaOpen;
     var modals = document.querySelectorAll('.modal-mask.open');
     if (modals.length) dimmed = true;
     var mask = $('mask');
@@ -1166,6 +1202,39 @@
     }
   }
 
+  // 输入框贴底悬浮：按输入框实际高度给消息列表留底部内边距。
+  // 聊天记录可以一直铺到页面底部，不再出现输入框上方那条空白带。
+  function hookComposerInset() {
+    var composer = $('composer');
+    var box = $('messages');
+    if (!composer || !box) return;
+    var lastHeight = -1;
+    function sync() {
+      // 仅窄屏（手机）为悬浮输入框；平板/桌面输入框仍在文档流中
+      if (!window.matchMedia || !window.matchMedia('(max-width: 839px)').matches) {
+        if (lastHeight !== -1) {
+          lastHeight = -1;
+          box.style.paddingBottom = '';
+          document.documentElement.style.removeProperty('--foc-composer-h');
+        }
+        return;
+      }
+      var visible = composer.offsetParent !== null && composer.offsetHeight > 0;
+      var h = visible ? composer.offsetHeight : 0;
+      if (h === lastHeight) return;
+      lastHeight = h;
+      document.documentElement.style.setProperty('--foc-composer-h', (h || 52) + 'px');
+      box.style.paddingBottom = visible ? (h + 18) + 'px' : '';
+    }
+    sync();
+    if (window.ResizeObserver) {
+      new ResizeObserver(sync).observe(composer);
+    }
+    var input = $('input');
+    if (input) input.addEventListener('input', sync);
+    window.addEventListener('resize', sync);
+  }
+
   function init() {
     buildBottomNav();
     buildSettingsSheet();
@@ -1180,6 +1249,7 @@
     hookTabs();
     hookNetworkStatus();
     hookKeyboardScroll();
+    hookComposerInset();
     hookEmojiFocusBlock();
     hookSendKeepFocus();
     hookMediaSave();

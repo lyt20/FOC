@@ -51,6 +51,11 @@ class FocJsBridge(private val activity: MainActivity) {
     }
 
     @JavascriptInterface
+    fun setChromeMedia(open: Boolean) {
+        activity.setChromeMedia(open)
+    }
+
+    @JavascriptInterface
     fun lock() {
         activity.lockNow()
     }

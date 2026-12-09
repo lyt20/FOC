@@ -262,6 +262,7 @@ MULTI_DEVICE_MODE = True               # 临时关闭单会话顶号，允许同
 MAX_EXTRA_CONNECTIONS_PER_NODE = 4     # 同一节点最多保留的额外设备连接（不含主连接）
 MULTIDEV_CAP = "multidev"              # 新版节点在握手 hello 中声明：同账号允许多条连接
 SUB_OWN_CAP = "sub-own"                # 握手能力：只接收发件/收件为自己的数据，不转发他人数据
+SUB_OWN_WATCH_MAX = 1024               # 握手时最多声明多少个“代收联系人”的哈希
 TRANSPORT_IDENTITY_FILE = "transport.json"  # 每台设备独有的拨号传输身份，不随备份导出
 PASSIVE_NEIGHBOR_CHECK_SECONDS = 50    # 被动邻居检查周期：未达到被动连接上限时不主动断开
 MAX_PEER_LIST = 100
@@ -395,6 +396,7 @@ PRESENCE_VIRTUAL_ID = "dc1" + base64.b32encode(
     hashlib.sha256(b"foc/presence/v1").digest()[:20]
 ).decode("ascii").lower()
 NODE_ID_RE = re.compile(r"^dc1[a-z2-7]{32}$")
+SUB_OWN_WATCH_RE = re.compile(r"^[0-9a-f]{64}$")
 REPL_COMMANDS = frozenset(
     {
         "/quit",
@@ -479,6 +481,11 @@ def canonical(obj: Any) -> bytes:
 def envelope_hash(envelope: dict) -> str:
     """用于环路防护：整个信封（含签名）的 SHA-256。"""
     return hashlib.sha256(canonical(envelope)).hexdigest()
+
+
+def sub_own_watch_hash(node_id: str) -> str:
+    """“不中继数据”白名单的哈希：只公布哈希，不向邻居泄露联系人 ID 列表。"""
+    return hashlib.sha256(node_id.encode("utf-8")).hexdigest()
 
 
 def mine_pow(envelope: dict, bits: Optional[int] = None) -> str:
@@ -5040,6 +5047,7 @@ class PeerConn:
     priority: bool = False          # 手动/引导/联系人拨号，可占用临时 burst 名额
     peer_multi: bool = False        # 对端握手声明支持同账号多连接（新版节点）
     peer_own_only: bool = False     # 对端声明只接收自己的数据，中继时跳过第三方信封
+    peer_watch: set[str] = field(default_factory=set)  # 对端关注的联系人哈希（保留联系人备份投递）
     sub_real_id: str = ""           # 使用传输身份拨号时，经签名绑定的真实账号 ID
     relay_violation: bool = False   # 本连接转发了他人数据（本机开启“不中继数据”时）
     local_shadow: bool = False      # 本连接拨号时使用了传输身份（兼容老节点）
@@ -5558,8 +5566,18 @@ class DchatNode:
             hello_listen_port = self.listen_port
             sign_key = self.identity_file["sign_priv"]
         caps = [MULTIDEV_CAP]
+        watch: list[str] = []
         if self.own_data_only():
             caps.append(SUB_OWN_CAP)
+            seen_ids: set[str] = set()
+            for row in self.store.list_contacts():
+                contact_id = str(row.get("node_id") or "")
+                if not NODE_ID_RE.match(contact_id) or contact_id in seen_ids:
+                    continue
+                seen_ids.add(contact_id)
+                watch.append(sub_own_watch_hash(contact_id))
+                if len(watch) >= SUB_OWN_WATCH_MAX:
+                    break
         hello = {
             "v": PROTOCOL_VERSION,
             "kind": "hello",
@@ -5573,6 +5591,10 @@ class DchatNode:
             "ts_ms": now_ms(),
             "caps": caps,
         }
+        if watch:
+            # 声明本机代为备份的联系人：邻居据此继续投递“发给这些联系人”的第三方信封，
+            # 用于联系人数据暂存；本机仍不转发这些数据。只公布哈希，不泄露联系人列表。
+            hello["watch"] = sorted(watch)
         if shadow and self.own_data_only():
             # 传输身份拨号时附带真实账号的签名绑定，让老中继仍能把“我自己的数据”发给本连接
             ts = now_ms()
@@ -5629,8 +5651,14 @@ class DchatNode:
         caps = message.get("caps")
         conn.peer_multi = isinstance(caps, list) and MULTIDEV_CAP in caps
         conn.peer_own_only = isinstance(caps, list) and SUB_OWN_CAP in caps
+        conn.peer_watch = set()
         conn.sub_real_id = ""
         if conn.peer_own_only:
+            raw_watch = message.get("watch")
+            if isinstance(raw_watch, list):
+                for item in raw_watch[:SUB_OWN_WATCH_MAX]:
+                    if isinstance(item, str) and SUB_OWN_WATCH_RE.match(item):
+                        conn.peer_watch.add(item)
             sub_real = message.get("sub_real")
             if isinstance(sub_real, dict):
                 try:
@@ -9608,6 +9636,11 @@ class DchatNode:
             return True
         if conn.sub_real_id and target == conn.sub_real_id:
             return True
+        if isinstance(target, str) and conn.peer_watch:
+            # 对端声明了它代为备份的联系人：继续投递“发给这些联系人”的第三方信封，
+            # 供其做联系人数据暂存；对端本身不会转发这些数据。
+            if sub_own_watch_hash(target) in conn.peer_watch:
+                return True
         return envelope.get("content_type") in SUBSCRIBER_RELAY_TYPES
 
     async def _send_relay_job(self, conn: PeerConn, items: list[dict]) -> int:
@@ -9941,6 +9974,10 @@ class DchatNode:
             else ""
         )
         last = self.store.last_group2_message(group_id)
+        last_body = (last or {}).get("body") or ""
+        last_preview = emoji_preview_text(last_body)
+        if len(last_preview) > 240:
+            last_preview = last_preview[:240] + "…"
         return {
             "node_id": group2_conv_id(group_id),
             "group_id": group_id,
@@ -9956,7 +9993,7 @@ class DchatNode:
             "member_count": int(group.get("member_count") or len(members)),
             "muted": bool(group.get("muted")),
             "pending": group["status"] in ("invited", "joining"),
-            "last_message": (last or {}).get("body") or "",
+            "last_message": last_preview,
             "last_message_ts": int((last or {}).get("ts_ms") or 0),
             "is_group": True,
             "avatar": "",
@@ -12372,7 +12409,7 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
     --scroll-thumb: rgba(230,232,235,.26); --scroll-thumb-hover: rgba(230,232,235,.46);
   }
   html[data-theme="dark"] #topbar .brand-mark { background: #e8eaec; color: #14161a; }
-  html[data-theme="dark"] .filecard { background: rgba(255,255,255,.05); }
+  html[data-theme="dark"] .filecard { background: var(--panel2); }
   html[data-theme="dark"] #chatHeader, html[data-theme="dark"] #composer,
   html[data-theme="dark"] .file-status, html[data-theme="dark"] .toast {
     box-shadow: 0 10px 28px rgba(0,0,0,.45); }
@@ -12572,10 +12609,9 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
   .dotsbtn:active { transform: scale(.94); }
   .dotsbtn svg { width: 18px; height: 18px; fill: currentColor; display: block; }
   #messagesWrap { flex: 1; min-height: 0; position: relative; display: flex; }
-  #messagesWrap::before, #messagesWrap::after { content: ''; position: absolute;
-    left: 0; right: 12px; height: 22px; z-index: 3; pointer-events: none; }
-  #messagesWrap::before { top: 0; background: linear-gradient(var(--bg), transparent); }
-  #messagesWrap::after { bottom: 0; background: linear-gradient(transparent, var(--bg)); }
+  #messagesWrap::before { content: ''; position: absolute; left: 0; right: 12px;
+    top: 0; height: 22px; z-index: 3; pointer-events: none;
+    background: linear-gradient(var(--bg), transparent); }
   #messages { flex: 1; min-height: 0; overflow-y: auto; padding: 22px 18px;
     display: flex; flex-direction: column; gap: 8px; will-change: scroll-position; }
   /* 统一细窄圆角滚动条：聊天、列表、抽屉、弹窗、表情网格与文本框 */
@@ -12689,11 +12725,11 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
   .sticon.failed { color: var(--muted); }
   .sticon.sending { color: var(--muted); }
   .day { text-align: center; color: var(--muted); font-size: 11px; margin: 10px 0; }
-  #composer { position: relative; margin: 6px 12px 10px; padding: 5px 5px 5px 9px; background: var(--panel);
-    border: 1px solid transparent; border-radius: 21px; display: flex; gap: 5px;
-    align-items: flex-end; box-shadow: 0 8px 22px rgba(16,24,40,.10); }
+  #composer { position: relative; margin: 6px 12px 10px; padding: 5px 6px; background: var(--panel);
+    border: 1px solid transparent; border-radius: 999px; display: flex; gap: 5px;
+    align-items: center; box-shadow: 0 8px 22px rgba(16,24,40,.10); }
   #composer textarea { flex: 1; background: transparent; border: none; color: var(--text);
-    border-radius: 16px; padding: 7px 7px; resize: none; font-size: 13px; font-family: inherit;
+    border-radius: 999px; padding: 7px 10px; resize: none; font-size: 13px; font-family: inherit;
     outline: none; max-height: 84px; min-height: 34px; height: 34px; line-height: 20px;
     -webkit-appearance: none; appearance: none; scrollbar-width: none; }
   /* 全局 textarea 滚动条会在输入框右缘形成一条竖杠，正好夹在输入框与发送键之间 */
@@ -12702,8 +12738,8 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
   #composer button { border: none; cursor: pointer; font-size: 13px; }
   #composer button:disabled { opacity: .5; cursor: not-allowed; }
   #composer button.filebtn { flex: 0 0 30px; width: 30px; height: 30px; min-width: 30px;
-    align-self: flex-end; padding: 0; display: inline-flex; align-items: center; justify-content: center;
-    background: var(--panel2); color: var(--muted); border-radius: 10px;
+    align-self: center; padding: 0; display: inline-flex; align-items: center; justify-content: center;
+    background: var(--panel2); color: var(--muted); border-radius: 50%;
     transition: background-color var(--fast) var(--ease), color var(--fast) var(--ease),
       transform .12s var(--ease); }
   #composer button.filebtn:hover { background: var(--selected); color: var(--accent); }
@@ -12711,7 +12747,7 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
   #composer button.filebtn svg { width: 16px; height: 16px; display: block; fill: none;
     stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
   #composer button.sendbtn { flex: 0 0 32px; width: 32px; height: 32px; min-width: 32px;
-    align-self: flex-end; padding: 0; display: inline-flex; align-items: center; justify-content: center;
+    align-self: center; padding: 0; display: inline-flex; align-items: center; justify-content: center;
     background: var(--accent); color: var(--accent-fg); border-radius: 50%;
     box-shadow: 0 4px 12px rgba(31,35,40,.26);
     transition: background-color var(--fast) var(--ease), transform .12s var(--ease); }
@@ -12731,7 +12767,7 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
   .file-status .fsbar i { display: block; height: 100%; width: 0; border-radius: 999px;
     background: var(--accent); transition: width .15s var(--ease); }
   .filecard { min-width: 180px; padding: 8px 10px; border-radius: 16px;
-    background: rgba(255,255,255,.6); }
+    background: var(--panel2); }
   .filecard .fname { font-weight: 600; word-break: break-all; }
   .filecard .fmeta { color: var(--muted); font-size: 11px; margin-top: 3px; }
   .filecard .fdl { display: inline-block; margin-top: 6px; color: var(--accent);
@@ -12756,13 +12792,17 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
   .filecard .fcancel:disabled { opacity: .5; cursor: default; }
   /* 语音条：按住说话、气泡内播放（8kHz/16bit 单声道 WAV） */
   /* 语音模式：输入框让位给「按住说话」大按钮 */
-  #composer .voice-hold { display: none; flex: 1; align-items: center;
+  #composer .composer-input-wrap { position: relative; flex: 1 1 auto; min-width: 0;
+    display: flex; align-items: center; }
+  #composer .voice-hold { position: absolute; inset: 0; display: flex; align-items: center;
     justify-content: center; min-height: 34px; margin: 0; padding: 0 12px;
     border: 1px solid var(--border); border-radius: 999px;
     background: var(--panel2); color: var(--text); font-size: 13px;
     font-family: inherit; cursor: pointer; touch-action: none;
     -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
-    transition: background-color var(--fast) var(--ease), color var(--fast) var(--ease); }
+    opacity: 0; transform: translateY(4px) scale(.985); pointer-events: none;
+    transition: background-color var(--fast) var(--ease), color var(--fast) var(--ease),
+      opacity .18s var(--ease), transform .22s var(--ease); }
   #composer .voice-hold:focus { outline: none; }
   #composer .voice-hold:focus-visible { outline: 2px solid var(--accent);
     outline-offset: 2px; }
@@ -12772,13 +12812,8 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
     color: var(--text); border-color: var(--accent); }
   #composer .voice-hold.recording:hover { background: var(--accent);
     color: var(--accent-fg); border-color: var(--accent); }
-  #composer.voice-mode textarea { display: none; }
-  #composer.voice-mode .voice-hold { display: flex;
-    animation: foc-hold-in .16s var(--ease); }
-  @keyframes foc-hold-in {
-    from { opacity: 0; transform: scale(.96); }
-    to { opacity: 1; transform: none; }
-  }
+  #composer.voice-mode textarea { opacity: 0; transform: translateY(-4px); pointer-events: none; }
+  #composer.voice-mode .voice-hold { opacity: 1; transform: none; pointer-events: auto; }
   /* 发送键三态：纸飞机（有内容）/ 话筒（空）/ 键盘（语音模式） */
   #composer button.sendbtn.is-mic, #composer button.sendbtn.is-kbd {
     background: var(--panel2); color: var(--text); box-shadow: none; }
@@ -12882,10 +12917,10 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
     color: #fff; font-size: 12px; }
   .img-viewer-bar #imgViewerName { color: rgba(255,255,255,.82); max-width: 58vw;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .img-viewer-bar .iconbtn { background: rgba(255,255,255,.12);
-    border-color: rgba(255,255,255,.2); color: #fff; text-decoration: none; }
-  .img-viewer-bar .iconbtn:hover { background: rgba(255,255,255,.2);
-    border-color: rgba(255,255,255,.35); color: #fff; }
+  .img-viewer-bar .iconbtn { background: #26282d;
+    border-color: transparent; color: #fff; text-decoration: none; }
+  .img-viewer-bar .iconbtn:hover { background: #34373d;
+    border-color: transparent; color: #fff; }
   /* 拖拽文件进入聊天页 */
   #chat.dragover { outline: 2px dashed var(--accent); outline-offset: -10px;
     border-radius: 18px; }
@@ -12920,13 +12955,14 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
   html[data-theme="dark"] .msg-menu { box-shadow: 0 12px 30px rgba(0,0,0,.5); }
   @keyframes toastIn { from { opacity: 0; transform: translateY(-8px) scale(.98); } to { opacity: 1; transform: none; } }
   /* detail drawer */
-  #drawer { position: fixed; top: 0; right: -340px; width: 320px; height: 100%; background: var(--panel);
+  #drawer { position: fixed; top: 0; right: 0; width: 320px; height: 100%; background: var(--panel);
     border-left: 1px solid var(--border); border-radius: 28px 0 0 28px;
     box-shadow: -10px 0 30px rgba(16,24,40,.08);
-    transition: right var(--normal) var(--ease), box-shadow var(--normal) var(--ease);
+    transform: translateX(340px);
+    transition: transform var(--normal) var(--ease), box-shadow var(--normal) var(--ease);
     z-index: 40; padding: 18px;
     display: flex; flex-direction: column; gap: 14px; overflow-y: auto; }
-  #drawer.open { right: 0; }
+  #drawer.open { transform: translateX(0); }
   #drawer h3 { margin: 0; font-size: 15px; }
   #drawer label { font-size: 11px; color: var(--muted); display: block; margin-bottom: 4px; }
   #drawer input { width: 100%; background: var(--bg); border: 1px solid var(--border); color: var(--text);
@@ -12964,15 +13000,30 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
     height: 16px; border: 1px solid var(--border); border-radius: 9px; background: transparent;
     color: var(--muted); font-size: 10px; cursor: pointer; vertical-align: bottom; }
   .gdelivery:hover { color: var(--text); border-color: var(--accent); }
-  .gmember { display: flex; align-items: center; gap: 8px; padding: 7px 0; border-bottom: 1px solid var(--border); }
+  #groupModal .modal-box { display: flex; flex-direction: column; }
+  #groupModal .modal-box > * { flex-shrink: 0; }
+  #groupModal .modal-box h3 { margin-bottom: 6px; }
+  #groupModal .modal-box .hint { margin: 0 0 10px; }
+  #groupMuteBtn.mutebtn { width: 100%; min-height: 42px; margin: 0 0 12px; border-radius: 999px; }
+  #groupMembers { display: flex; flex-direction: column; gap: 8px; margin: 0 0 12px; }
+  .gmember { display: flex; align-items: center; gap: 8px; padding: 10px 12px;
+    border-radius: 16px; background: var(--panel2); }
   .gmember .gname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .gmember .role { font-size: 10px; color: var(--accent); }
-  #groupAddRow { display: flex; align-items: center; gap: 8px; margin-top: 12px; }
-  #groupAddSelect { flex: 1; min-width: 0; height: 36px; background: var(--panel2); border: 1px solid var(--border);
-    border-radius: 999px; padding: 0 14px; color: var(--text); font-size: 12px; outline: none;
-    transition: border-color var(--fast) var(--ease), box-shadow var(--fast) var(--ease); }
-  #groupAddSelect:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(31,35,40,.12); }
-  #groupAddBtn { flex: 0 0 auto; height: 36px; display: inline-flex; align-items: center; justify-content: center;
+  .gmember .role { flex: 0 0 auto; font-size: 10px; color: var(--accent); background: var(--selected);
+    border-radius: 999px; padding: 2px 8px; }
+  .gmember .iconbtn { flex: 0 0 auto; padding: 4px 10px; font-size: 11px; color: var(--muted);
+    border-color: transparent; background: transparent; }
+  .gmember .iconbtn:hover { color: var(--err); border-color: transparent; background: rgba(198,40,40,.08); }
+  #groupAddRow { display: flex; align-items: center; gap: 8px; margin-top: 0; }
+  #groupAddPicker { flex: 1; min-width: 0; height: 42px; display: flex; align-items: center;
+    justify-content: space-between; gap: 8px; padding: 0 16px; border: 1px solid transparent;
+    border-radius: 999px; background: var(--panel2); color: var(--text); font-size: 12px;
+    font-family: inherit; cursor: pointer; text-align: left; }
+  #groupAddPicker:disabled { opacity: .55; cursor: not-allowed; }
+  #groupAddPicker span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #groupAddPicker svg { width: 14px; height: 14px; flex: 0 0 14px; fill: none; stroke: currentColor;
+    stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; opacity: .65; }
+  #groupAddBtn { flex: 0 0 auto; height: 42px; display: inline-flex; align-items: center; justify-content: center;
     gap: 6px; padding: 0 16px; border: none; border-radius: 999px; background: var(--accent);
     color: var(--accent-fg); font-size: 12px; font-weight: 500; cursor: pointer; white-space: nowrap;
     transition: background-color var(--fast) var(--ease), box-shadow var(--fast) var(--ease),
@@ -12982,6 +13033,27 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
   #groupAddBtn:not(:disabled):hover { background: var(--accent2); box-shadow: 0 4px 14px rgba(31,35,40,.2); }
   #groupAddBtn:not(:disabled):active { transform: scale(.97); }
   #groupAddBtn:disabled { opacity: .55; cursor: not-allowed; }
+  #groupLeaveBtn { margin-top: 12px; }
+  .group-picker-box { display: flex; flex-direction: column; max-height: 72vh; }
+  .group-picker-list { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 8px;
+    overflow-y: auto; margin-top: 4px; }
+  .group-picker-item { display: flex; align-items: center; gap: 10px; width: 100%;
+    padding: 10px 12px; border: 1px solid transparent; border-radius: 16px;
+    background: var(--panel2); color: var(--text); font-family: inherit;
+    text-align: left; cursor: pointer; }
+  .group-picker-item.selected { background: var(--selected); box-shadow: inset 0 0 0 1px var(--accent); }
+  .group-picker-item .avatar { width: 36px; height: 36px; flex: 0 0 36px; font-size: 14px; }
+  .group-picker-info { flex: 1; min-width: 0; }
+  .group-picker-info .name { font-size: 14px; font-weight: 600; overflow: hidden;
+    text-overflow: ellipsis; white-space: nowrap; }
+  .group-picker-info .sub { margin-top: 2px; font-size: 11px; color: var(--muted);
+    font-family: monospace; }
+  .group-picker-check { flex: 0 0 auto; color: var(--accent); font-size: 16px; opacity: 0; }
+  .group-picker-item.selected .group-picker-check { opacity: 1; }
+  .group-picker-empty { padding: 24px 0; color: var(--muted); font-size: 12px; text-align: center; }
+  #emojiModal .modal-box { display: flex; flex-direction: column; }
+  #emojiModal .modal-box .hint { margin: 0 0 12px; }
+  #emojiModal .ghostbtn { width: 100%; margin-top: 12px; }
   .emoji-img { width: 80px; height: 80px; object-fit: contain; vertical-align: middle;
     border-radius: 6px; margin: 2px 0; }
   .emoji-grid { display: grid; grid-template-columns: repeat(auto-fill, 80px); gap: 10px;
@@ -13083,8 +13155,7 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
     width: 420px; max-width: 92vw; max-height: 90vh; overflow-y: auto; padding: 20px; position: relative;
     box-shadow: 0 16px 40px rgba(16,24,40,.18);
     opacity: 0; transform: scale(0); transform-origin: top left;
-    transition: transform .24s var(--ease), opacity .24s var(--ease);
-    will-change: transform, opacity; }
+    transition: transform .24s var(--ease), opacity .24s var(--ease); }
   .modal-mask.open .modal-box { opacity: 1; transform: scale(1); }
   .modal-box.modal-large {
     transform-origin: left center;
@@ -13180,7 +13251,8 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
     border-top: none; display: none; }
   /* 过渡与动效 */
   .add-box input, #composer textarea, #drawer input, .modal-box input, .modal-box textarea {
-    transition: border-color var(--fast) var(--ease), box-shadow var(--fast) var(--ease);
+    transition: border-color var(--fast) var(--ease), box-shadow var(--fast) var(--ease),
+      opacity .18s var(--ease), transform .22s var(--ease);
   }
   .add-box input:focus, #composer textarea:focus, #drawer input:focus,
   .modal-box input:focus, .modal-box textarea:focus {
@@ -13193,7 +13265,7 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
   .add-box button:hover, #drawer .row2 button:hover,
   /* 语音相关按钮有各自的 hover 配色（--selected + --text），
      不能被 accent2 的反转色接管，否则浅色下是黑底黑字、深色下是白底白字 */
-  #composer button:not(:disabled):not(.voice-hold):not(.is-mic):not(.is-kbd):hover,
+  #composer button:not(:disabled):not(.voice-hold):not(.is-mic):not(.is-kbd):not(.filebtn):hover,
   .modal-box button.primary:not(:disabled):hover {
     background: var(--accent2); box-shadow: 0 4px 14px rgba(31,35,40,.2);
   }
@@ -13338,8 +13410,10 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
       <button id="fileBtn" class="filebtn" type="button" title="发送文件" aria-label="发送文件">
         <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
       </button>
-      <textarea id="input" rows="1" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea>
-      <button id="voiceHoldBtn" class="voice-hold" type="button" title="按住说话（最长 60 秒）">按住 说话</button>
+      <div class="composer-input-wrap">
+        <textarea id="input" rows="1" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea>
+        <button id="voiceHoldBtn" class="voice-hold" type="button" title="按住说话（最长 60 秒）">按住 说话</button>
+      </div>
       <button id="sendBtn" class="sendbtn" title="发送" aria-label="发送">
         <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
           <path d="M3.4 20.4l17.45-7.48a1 1 0 000-1.84L3.4 3.6a1 1 0 00-1.4.92v5.06a1 1 0 00.76.97L15 12 2.76 13.45a1 1 0 00-.76.97v5.06a1 1 0 001.4.92z"></path>
@@ -13418,7 +13492,12 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
     <button class="mutebtn" id="groupMuteBtn" type="button">正常通知 · 点击免打扰</button>
     <div id="groupMembers"></div>
     <div class="row2" id="groupAddRow">
-      <select id="groupAddSelect"></select>
+      <button id="groupAddPicker" class="group-add-picker" type="button">
+        <span id="groupAddPickerText">选择联系人</span>
+        <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+          <path d="M6 9l6 6 6-6"></path>
+        </svg>
+      </button>
       <button id="groupAddBtn" type="button">
         <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
           <path d="M12 5v14M5 12h14"></path>
@@ -13427,6 +13506,16 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
       </button>
     </div>
     <button class="danger-btn" id="groupLeaveBtn">退出群聊</button>
+  </div>
+</div>
+
+<!-- 邀请成员选择器 -->
+<div class="modal-mask" id="groupPickerModal">
+  <div class="modal-box group-picker-box">
+    <button class="close" id="groupPickerClose">×</button>
+    <h3>邀请成员</h3>
+    <div class="hint">选择一个可邀请的联系人</div>
+    <div class="group-picker-list" id="groupPickerList"></div>
   </div>
 </div>
 
@@ -13697,7 +13786,8 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
   var currentPeer = null, chatLoadSeq = 0, contacts = [], peers = [], groups = [], unread = {}, tab = 'contacts', lastRenderedTab = '', msgScrollAnim = 0, origTitle = document.title, notifyMuted = false, contactQuery = '';
   var activeSyncTasks = [], syncProgressTimer = 0, syncProgressLast = 0, syncPanelTimer = 0;
   var contactsSig = '', groupsSig = '', peersSig = '', renderListRaf = 0, listItems = {}, modalSig = '';
-  var groupModalId = null, emojis = [], emojisLoaded = false;
+  var groupModalId = null, groupAddSelected = null, groupInviteChoices = [];
+  var emojis = [], emojisLoaded = false;
   var EMOJI_MAX_BYTES = 32 * 1024, EMOJI_MAX_TAGS = 20, EMOJI_LIBRARY_MAX = 500;
   var EMOJI_RENDER_MAX_B64 = 4 * 1024 * 1024;  // 兼容历史消息里超出当前上限的表情
   function isGroupConv(id){ return String(id || '').indexOf('g2_') === 0; }
@@ -14005,6 +14095,10 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
     var arr = tab==='contacts'
       ? groups.filter(matchContact).concat(contacts.filter(matchContact))
       : peers;
+    var contactIdSet = {};
+    for (var ci0 = 0; ci0 < contacts.length; ci0++){
+      contactIdSet[contacts[ci0].node_id] = 1;
+    }
     if (!arr.length){
       var emptyText = tab==='contacts'
         ? (contactQuery ? '没有匹配的联系人或群聊' : '暂无联系人，点击「+」粘贴身份卡')
@@ -14046,7 +14140,7 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
         : (it.avatar
           ? '<img alt="" src="'+escapeAttr(it.avatar)+'">'
           : (name ? escapeHtml(name[0].toUpperCase()) : '?'));
-      var isContact = contacts.some(function(c){ return c.node_id === it.node_id; });
+      var isContact = !!contactIdSet[it.node_id];
       var delBtn = (tab === 'peers' && !isContact)
         ? '<button class="item-del" title="删除节点">删除</button>' : '';
       var avatarHtml = '<div class="avatar">'+avatar+
@@ -14483,7 +14577,7 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
       var mime = (count < EMOJI_MAX_TAGS && b64.length <= EMOJI_RENDER_MAX_B64)
         ? emojiMimeFromB64(b64) : '';
       if (mime){
-        out += '<img class="emoji-img" alt="[表情]" src="data:'+mime+';base64,'+b64+'">';
+        out += '<img class="emoji-img" alt="[表情]" loading="lazy" decoding="async" src="data:'+mime+';base64,'+b64+'">';
       } else {
         out += '[表情]';
       }
@@ -15586,13 +15680,17 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
   function applySendIcon(btn, mode){
     if (btn.__sendMode === mode) return;
     btn.__sendMode = mode;
+    var token = (btn.__sendSwapToken || 0) + 1;
+    btn.__sendSwapToken = token;
     btn.classList.add('swapping');
     setTimeout(function(){
+      if (btn.__sendSwapToken !== token) return;
       btn.innerHTML = mode === 'kbd' ? ICON_KEYBOARD
         : (mode === 'mic' ? ICON_MIC : ICON_SEND_PLANE);
       // 新图标要先以淡出态渲染一帧，再移除 swapping，才会淡入而不是直接跳出
       void btn.offsetWidth;
       requestAnimationFrame(function(){
+        if (btn.__sendSwapToken !== token) return;
         btn.classList.remove('swapping');
       });
     }, 130);
@@ -16020,7 +16118,35 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
         refreshTitle();
         if (!ev.muted && !notifyMuted) toast('新消息：'+(ev.alias||short(ev.node_id)));
       }
-      if (ev.group_id) refreshGroups(); else refreshContacts();
+      // 列表预览就地更新，避免每条消息都全量拉 /api/contacts 或 /api/groups2
+      if (ev.group_id){
+        var g = null;
+        for (var gi = 0; gi < groups.length; gi++){
+          if (groups[gi].group_id === ev.group_id){ g = groups[gi]; break; }
+        }
+        if (g && typeof ev.text === 'string' && ev.text){
+          g.last_message = emojiPreviewText(ev.text);
+          g.last_message_ts = ev.ts_ms || g.last_message_ts || 0;
+          scheduleRenderList();
+        } else {
+          refreshGroups();
+        }
+      } else {
+        var c = null;
+        for (var ci = 0; ci < contacts.length; ci++){
+          if (contacts[ci].node_id === ev.node_id){ c = contacts[ci]; break; }
+        }
+        if (c){
+          if (typeof ev.text === 'string' && ev.text) c.last_message = emojiPreviewText(ev.text);
+          c.last_message_ts = ev.ts_ms || c.last_message_ts || 0;
+          if (typeof ev.alias === 'string') c.alias = ev.alias;
+          if (typeof ev.avatar === 'string') c.avatar = ev.avatar;
+          if (typeof ev.muted === 'boolean') c.muted = ev.muted;
+          scheduleRenderList();
+        } else {
+          refreshContacts();
+        }
+      }
       return;
     }
     if (ev.kind === 'group2_invite'){
@@ -16064,7 +16190,6 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
         updateGroupDelivery(ev.msg_id, ev.delivery);
       }
       updateMsgStatus(ev.node_id, ev.msg_id, ev.kind==='ack'?'delivered':'failed');
-      if (isGroupConv(ev.node_id)) refreshGroups(); else refreshContacts();
       return;
     }
     if (ev.kind === 'peer_online' || ev.kind === 'peer_offline' || ev.kind === 'new_contact'
@@ -16118,15 +16243,30 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
   function closeDrawer(){ $('drawer').classList.remove('open'); $('mask').classList.remove('open'); }
 
   // 我的表情包
-  var emojiHideTimer = 0, emojiCloseTimer = 0;
+  var emojiHideTimer = 0, emojiCloseTimer = 0, emojiHoverTimer = 0;
+  var emojiFetchPromise = null, emojiDataVersion = 0, emojiFetchSeq = 0;
+  var emojiPopoverVersion = -1, emojiGridVersion = -1;
+  var emojiPreloadCache = Object.create(null);
+  function runWhenIdle(fn){
+    if (window.requestIdleCallback){
+      window.requestIdleCallback(fn, {timeout: 2000});
+    } else {
+      setTimeout(fn, 80);
+    }
+  }
+  function cancelEmojiHover(){
+    if (emojiHoverTimer){ clearTimeout(emojiHoverTimer); emojiHoverTimer = 0; }
+  }
   function showEmojiPopover(){
     if (!currentPeer) return;
+    cancelEmojiHover();
     if (emojiHideTimer){ clearTimeout(emojiHideTimer); emojiHideTimer = 0; }
     var pop = $('emojiPopover');
     if (emojiCloseTimer){ clearTimeout(emojiCloseTimer); emojiCloseTimer = 0; }
     pop.classList.remove('closing');
     pop.classList.add('open');
     loadEmojis(false);
+    renderEmojiPopover();
   }
   function closeEmojiPopover(){
     var pop = $('emojiPopover');
@@ -16153,17 +16293,60 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
     prepareModal('emojiModal');
     $('emojiModal').classList.add('open');
     loadEmojis(false);
+    renderEmojiGrid();
   }
   function closeEmojiModal(){ $('emojiModal').classList.remove('open'); }
+  function renderVisibleEmojiViews(){
+    var pop = $('emojiPopover');
+    if (pop && pop.classList.contains('open')) renderEmojiPopover();
+    var modal = $('emojiModal');
+    if (modal && modal.classList.contains('open')) renderEmojiGrid();
+  }
   function loadEmojis(force){
-    if (emojisLoaded && !force){ renderEmojiGrid(); renderEmojiPopover(); return; }
-    apiGet('/api/emojis').then(function(r){
+    if (emojisLoaded && !force){
+      renderVisibleEmojiViews();
+      return Promise.resolve();
+    }
+    if (emojiFetchPromise && !force) return emojiFetchPromise;
+    var seq = ++emojiFetchSeq;
+    emojiFetchPromise = apiGet('/api/emojis').then(function(r){
+      if (seq !== emojiFetchSeq) return;
+      emojiFetchPromise = null;
       if (!r.ok){ toast(r.error||'加载表情包失败', true); return; }
       emojis = r.data || [];
       emojisLoaded = true;
-      renderEmojiGrid();
-      renderEmojiPopover();
+      emojiDataVersion++;
+      emojiPopoverVersion = -1;
+      emojiGridVersion = -1;
+      emojiPreloadCache = Object.create(null);
+      renderVisibleEmojiViews();
+      preloadEmojiImages();
+    }, function(){
+      if (seq === emojiFetchSeq) emojiFetchPromise = null;
     });
+    return emojiFetchPromise;
+  }
+  function preloadEmojis(){
+    if (!emojisLoaded){ loadEmojis(false); return; }
+    preloadEmojiImages();
+  }
+  function preloadEmojiImages(){
+    var limit = (window.matchMedia && window.matchMedia('(max-width: 839px)').matches) ? 60 : 120;
+    var queue = emojis.filter(function(item){
+      return item && item.id && !emojiPreloadCache[item.id];
+    }).slice(0, limit);
+    function next(){
+      if (!queue.length) return;
+      queue.splice(0, 8).forEach(function(item){
+        var img = new Image();
+        img.decoding = 'async';
+        emojiPreloadCache[item.id] = img;
+        img.src = 'data:'+item.mime+';base64,'+item.data;
+        if (img.decode) img.decode().catch(function(){});
+      });
+      runWhenIdle(next);
+    }
+    runWhenIdle(next);
   }
   var emojiOrderBusy = false, emojiOrderPending = false;
   function persistEmojiOrder(){
@@ -16182,21 +16365,58 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
       if (emojiOrderPending){ emojiOrderPending = false; persistEmojiOrder(); }
     });
   }
+  function emojiIndexMap(){
+    var map = {};
+    for (var i = 0; i < emojis.length; i++) map[emojis[i].id] = i;
+    return map;
+  }
+  function refreshEmojiMoveState(box){
+    if (!box) return;
+    var indexMap = emojiIndexMap();
+    var cells = box.querySelectorAll('.emoji-cell[data-emoji-id]');
+    for (var i = 0; i < cells.length; i++){
+      var cell = cells[i];
+      var idx = indexMap[cell.dataset.emojiId];
+      var left = cell.querySelector('.emoji-move.left');
+      var right = cell.querySelector('.emoji-move.right');
+      if (left) left.disabled = idx === undefined || idx <= 0;
+      if (right) right.disabled = idx === undefined || idx >= emojis.length - 1;
+    }
+  }
+  function syncEmojiOrder(box){
+    if (!box) return;
+    var cells = {};
+    var nodes = box.querySelectorAll('.emoji-cell[data-emoji-id]');
+    for (var i = 0; i < nodes.length; i++){
+      cells[nodes[i].dataset.emojiId] = nodes[i];
+    }
+    var moved = 0;
+    emojis.forEach(function(item){
+      var cell = cells[item.id];
+      if (!cell) return;
+      box.appendChild(cell);
+      moved++;
+    });
+    if (moved && box.id === 'emojiGrid') refreshEmojiMoveState(box);
+  }
   function moveEmoji(index, delta){
     var target = index + delta;
     if (index < 0 || target < 0 || target >= emojis.length) return;
     var item = emojis.splice(index, 1)[0];
     emojis.splice(target, 0, item);
-    renderEmojiGrid(true);
-    renderEmojiPopover();
+    syncEmojiOrder($('emojiGrid'));
+    syncEmojiOrder($('emojiPopoverGrid'));
     persistEmojiOrder();
   }
-  function emojiCell(item, allowDelete, index){
+  function emojiCell(item, allowDelete){
     var cell = document.createElement('div');
     cell.className = 'emoji-cell';
+    cell.dataset.emojiId = item.id;
     cell.title = item.name || '表情';
     var img = document.createElement('img');
     img.alt = item.name || '表情';
+    img.loading = 'lazy';
+    img.decoding = 'async';
     img.src = 'data:'+item.mime+';base64,'+item.data;
     cell.appendChild(img);
     if (allowDelete){
@@ -16212,8 +16432,11 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
           apiPost('/api/emojis/delete', {id:item.id}).then(function(r){
             if (!r.ok){ toast(r.error||'删除失败', true); return; }
             emojis = emojis.filter(function(x){ return x.id !== item.id; });
-            renderEmojiGrid();
-            renderEmojiPopover();
+            delete emojiPreloadCache[item.id];
+            removeEmojiCells(item.id);
+            if (emojis.length === 1){ emojiGridVersion = -1; renderEmojiGrid(true); }
+            renderEmojiEmptyStates();
+            refreshEmojiMoveState($('emojiGrid'));
           });
         });
       };
@@ -16225,8 +16448,7 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
         left.title = '前移';
         left.setAttribute('aria-label', '前移');
         left.innerHTML = '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M7.5 2.5L4 6l3.5 3.5"></path></svg>';
-        left.disabled = index <= 0;
-        left.onclick = function(e){ e.stopPropagation(); moveEmoji(index, -1); };
+        left.onclick = function(e){ e.stopPropagation(); moveEmoji(currentEmojiIndex(item.id), -1); };
         cell.appendChild(left);
         var right = document.createElement('button');
         right.type = 'button';
@@ -16234,41 +16456,103 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
         right.title = '后移';
         right.setAttribute('aria-label', '后移');
         right.innerHTML = '<svg viewBox="0 0 12 12" aria-hidden="true"><path d="M4.5 2.5L8 6l-3.5 3.5"></path></svg>';
-        right.disabled = index >= emojis.length - 1;
-        right.onclick = function(e){ e.stopPropagation(); moveEmoji(index, 1); };
+        right.onclick = function(e){ e.stopPropagation(); moveEmoji(currentEmojiIndex(item.id), 1); };
         cell.appendChild(right);
       }
     }
     cell.onclick = function(){ sendEmoji(item, allowDelete); };
     return cell;
   }
+  function currentEmojiIndex(emojiId){
+    for (var i = 0; i < emojis.length; i++){
+      if (emojis[i].id === emojiId) return i;
+    }
+    return -1;
+  }
+  function removeEmojiCells(emojiId){
+    var boxes = [$('emojiGrid'), $('emojiPopoverGrid')];
+    boxes.forEach(function(box){
+      if (!box) return;
+      var cell = box.querySelector('.emoji-cell[data-emoji-id="'+emojiId+'"]');
+      if (cell) cell.remove();
+    });
+  }
+  function renderEmojiEmptyStates(){
+    var grid = $('emojiGrid');
+    if (grid && emojiGridVersion === emojiDataVersion &&
+        !emojis.length && !grid.querySelector('.emoji-cell')){
+      grid.innerHTML = '<div class="emoji-empty">还没有表情，点击下方按钮添加</div>';
+    }
+    var pop = $('emojiPopoverGrid');
+    if (pop && emojiPopoverVersion === emojiDataVersion &&
+        !emojis.length && !pop.querySelector('.emoji-cell')){
+      pop.innerHTML = '<div class="emoji-empty">还没有表情，点“管理”添加</div>';
+    }
+  }
+  function prependEmojiCell(item){
+    var grid = $('emojiGrid');
+    if (grid && emojiGridVersion === emojiDataVersion){
+      if (emojis.length === 2){
+        // 1→2 需要让旧表情也出现排序按钮：只有两个节点，重建很便宜
+        emojiGridVersion = -1;
+        renderEmojiGrid(true);
+      } else {
+        var empty = grid.querySelector('.emoji-empty');
+        if (empty) empty.remove();
+        grid.insertBefore(emojiCell(item, true), grid.firstChild);
+        refreshEmojiMoveState(grid);
+      }
+    }
+    var pop = $('emojiPopoverGrid');
+    if (pop && emojiPopoverVersion === emojiDataVersion){
+      var empty2 = pop.querySelector('.emoji-empty');
+      if (empty2) empty2.remove();
+      pop.insertBefore(emojiCell(item, false), pop.firstChild);
+    }
+  }
   function renderEmojiGrid(keepScroll){
     var box = $('emojiGrid');
+    if (!box) return;
+    if (emojiGridVersion === emojiDataVersion && box.querySelector('.emoji-cell')){
+      if (!keepScroll) refreshEmojiMoveState(box);
+      return;
+    }
     var top = keepScroll ? box.scrollTop : 0;
     box.innerHTML = '';
     if (!emojis.length){
       var empty = document.createElement('div');
       empty.className = 'emoji-empty';
-      empty.textContent = '还没有表情，点击下方按钮添加';
+      empty.textContent = emojisLoaded ? '还没有表情，点击下方按钮添加' : '加载中…';
       box.appendChild(empty);
       box.scrollTop = top;
+      emojiGridVersion = emojiDataVersion;
       return;
     }
-    emojis.forEach(function(item, index){ box.appendChild(emojiCell(item, true, index)); });
+    var frag = document.createDocumentFragment();
+    emojis.forEach(function(item){ frag.appendChild(emojiCell(item, true)); });
+    box.appendChild(frag);
+    refreshEmojiMoveState(box);
+    emojiGridVersion = emojiDataVersion;
     box.scrollTop = top;
   }
   function renderEmojiPopover(){
     var box = $('emojiPopoverGrid');
     if (!box) return;
+    if (emojiPopoverVersion === emojiDataVersion &&
+        (box.querySelector('.emoji-cell') || box.querySelector('.emoji-empty'))) return;
     box.innerHTML = '';
     if (!emojis.length){
       var empty = document.createElement('div');
       empty.className = 'emoji-empty';
       empty.textContent = emojisLoaded ? '还没有表情，点“管理”添加' : '加载中…';
       box.appendChild(empty);
+      emojiPopoverVersion = emojiDataVersion;
       return;
     }
-    emojis.forEach(function(item){ box.appendChild(emojiCell(item, false)); });
+    var frag = document.createDocumentFragment();
+    emojis.forEach(function(item){ frag.appendChild(emojiCell(item, false)); });
+    box.appendChild(frag);
+    emojiPopoverVersion = emojiDataVersion;
   }
   function sendEmoji(item, fromModal){
     if (!currentPeer){ toast('请先选择一个联系人', true); return; }
@@ -16301,8 +16585,7 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
     if (skipped) errors.push('超出上限，已跳过 '+skipped+' 个（最多 '+EMOJI_LIBRARY_MAX+' 个）');
     function next(){
       if (index >= list.length){
-        emojisLoaded = false;
-        loadEmojis(true);
+        if (!emojisLoaded && !emojiFetchPromise) loadEmojis(true);
         if (errors.length) toast(errors[0], true);
         else if (added) toast('已添加 '+added+' 个表情');
         return;
@@ -16316,8 +16599,17 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
           name: file.name.replace(/\.[^.]+$/, ''),
           data: out.base64
         }).then(function(r){
-          if (!r.ok) errors.push(file.name+'：'+(r.error||'添加失败'));
-          else added++;
+          if (!r.ok){
+            errors.push(file.name+'：'+(r.error||'添加失败'));
+          } else {
+            added++;
+            if (r.data && r.data.id){
+              emojis.unshift(r.data);
+              prependEmojiCell(r.data);
+            } else {
+              emojisLoaded = false;
+            }
+          }
           next();
         }, function(){
           errors.push(file.name+'：添加失败');
@@ -16343,7 +16635,7 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
     var g = groups.filter(function(x){ return x.node_id===currentPeer; })[0];
     if (!g){ closeGroupModal(); return; }
     groupModalId = g.group_id;
-    var prevSelected = $('groupAddSelect').value;
+    var prevSelected = groupAddSelected;
     $('groupModalTitle').textContent = g.name || '群聊';
     $('groupModalMeta').textContent = g.member_count + ' 人 · v' + (g.version || 1) + ' · ' +
       (g.is_owner ? '我是群主' : '群主 ' + short(g.owner_id));
@@ -16361,32 +16653,29 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
       if (btn) btn.onclick = function(){ removeGroupMember(g.group_id, m.node_id); };
       box.appendChild(row);
     });
-    var sel = $('groupAddSelect'); sel.innerHTML = '';
-    var choices = 0;
+    groupInviteChoices = [];
     if (g.is_owner){
       var ids = {}; (g.members || []).forEach(function(m){ ids[m.node_id] = 1; });
-      contacts.filter(function(c){
+      groupInviteChoices = contacts.filter(function(c){
         return !ids[c.node_id] && c.group2_capable === true;
-      }).forEach(function(c){
-        var opt = document.createElement('option');
-        opt.value = c.node_id;
-        opt.textContent = c.alias || short(c.node_id);
-        sel.appendChild(opt);
-        choices++;
       });
-      if (!choices){
-        var empty = document.createElement('option');
-        empty.value = '';
-        empty.textContent = '暂无可邀请的新版本联系人';
-        sel.appendChild(empty);
-      } else if (prevSelected){
-        for (var i = 0; i < sel.options.length; i++){
-          if (sel.options[i].value === prevSelected){ sel.value = prevSelected; break; }
-        }
-      }
     }
+    var chosen = null;
+    if (prevSelected){
+      chosen = groupInviteChoices.filter(function(c){ return c.node_id === prevSelected; })[0] || null;
+    }
+    if (!chosen && groupInviteChoices.length) chosen = groupInviteChoices[0];
+    groupAddSelected = chosen ? chosen.node_id : null;
+    var pickerText = $('groupAddPickerText');
+    if (pickerText){
+      pickerText.textContent = chosen
+        ? (chosen.alias || short(chosen.node_id))
+        : (groupInviteChoices.length ? '选择联系人' : '暂无可邀请的新版本联系人');
+    }
+    var picker = $('groupAddPicker');
+    if (picker) picker.disabled = !groupInviteChoices.length;
     $('groupAddRow').style.display = g.is_owner ? 'flex' : 'none';
-    $('groupAddBtn').disabled = !choices;
+    $('groupAddBtn').disabled = !groupAddSelected;
     $('groupAddBtnText').textContent = '邀请成员';
     var leaveBtn = $('groupLeaveBtn');
     leaveBtn.textContent = g.is_owner ? '解散群聊' : '退出群聊';
@@ -16395,12 +16684,43 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
     $('groupModal').classList.add('open');
     modalSig = groupModalSignature(g);
   }
-  function closeGroupModal(){ groupModalId = null; modalSig = ''; $('groupModal').classList.remove('open'); }
+  function closeGroupModal(){ groupModalId = null; modalSig = ''; $('groupModal').classList.remove('open'); closeGroupPicker(); }
+  function openGroupPicker(){
+    if (!groupInviteChoices.length){ toast('暂无可邀请的新版本联系人', true); return; }
+    var list = $('groupPickerList'); list.innerHTML = '';
+    groupInviteChoices.forEach(function(c){
+      var row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'group-picker-item' + (c.node_id === groupAddSelected ? ' selected' : '');
+      var av = document.createElement('div'); av.className = 'avatar';
+      setAvatarBox(av, c.avatar || '',
+        (c.alias ? c.alias[0] : (c.node_id[0] || '?')).toUpperCase());
+      var info = document.createElement('div'); info.className = 'group-picker-info';
+      var nm = document.createElement('div'); nm.className = 'name';
+      nm.textContent = c.alias || short(c.node_id);
+      var sub = document.createElement('div'); sub.className = 'sub';
+      sub.textContent = short(c.node_id);
+      info.appendChild(nm); info.appendChild(sub);
+      var check = document.createElement('span'); check.className = 'group-picker-check';
+      check.textContent = '✓';
+      row.appendChild(av); row.appendChild(info); row.appendChild(check);
+      row.onclick = function(){
+        groupAddSelected = c.node_id;
+        $('groupAddPickerText').textContent = c.alias || short(c.node_id);
+        $('groupAddBtn').disabled = false;
+        closeGroupPicker();
+      };
+      list.appendChild(row);
+    });
+    prepareModal('groupPickerModal');
+    $('groupPickerModal').classList.add('open');
+  }
+  function closeGroupPicker(){ $('groupPickerModal').classList.remove('open'); }
   function addGroupMember(){
     var g = groups.filter(function(x){ return x.group_id===groupModalId; })[0];
     if (!g) return;
-    var mid = $('groupAddSelect').value;
-    if (!mid){ toast('暂无可邀请的新版本联系人', true); return; }
+    var mid = groupAddSelected;
+    if (!mid){ toast('请先选择联系人', true); return; }
     var btn = $('groupAddBtn');
     btn.disabled = true;
     $('groupAddBtnText').textContent = '发送中…';
@@ -16652,7 +16972,9 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
   }
   // 图片大图预览
   function openImageViewer(src, dl, name){
-    $('imgViewerImg').src = src;
+    var img = $('imgViewerImg');
+    img.decoding = 'async';
+    img.src = src;
     $('imgViewerName').textContent = name || '图片';
     var link = $('imgViewerDl');
     link.href = dl;
@@ -16883,7 +17205,10 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
   $('addContactBtn').onclick = openAddModal;
   $('addGroupBtn').onclick = createGroup;
   $('groupModalClose').onclick = closeGroupModal;
+  $('groupAddPicker').onclick = openGroupPicker;
   $('groupAddBtn').onclick = addGroupMember;
+  $('groupPickerClose').onclick = closeGroupPicker;
+  $('groupPickerModal').addEventListener('click', function(e){ if (e.target === this) closeGroupPicker(); });
   $('groupMuteBtn').onclick = function(){
     var g = groups.filter(function(x){ return x.group_id===groupModalId; })[0];
     if (!g) return;
@@ -16896,8 +17221,17 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
   };
   $('groupModal').addEventListener('click', function(e){ if (e.target === this) closeGroupModal(); });
   $('emojiBtn').onclick = showEmojiPopover;
-  $('emojiBtn').addEventListener('mouseenter', showEmojiPopover);
-  $('emojiBtn').addEventListener('mouseleave', function(){ hideEmojiPopover(false); });
+  $('emojiBtn').addEventListener('mouseenter', function(){
+    cancelEmojiHover();
+    emojiHoverTimer = setTimeout(function(){
+      emojiHoverTimer = 0;
+      showEmojiPopover();
+    }, 120);
+  });
+  $('emojiBtn').addEventListener('mouseleave', function(){
+    cancelEmojiHover();
+    hideEmojiPopover(false);
+  });
   $('emojiPopover').addEventListener('mouseenter', function(){
     if (emojiHideTimer){ clearTimeout(emojiHideTimer); emojiHideTimer = 0; }
   });
@@ -17211,6 +17545,10 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
     if (!ctx) return;
     var dpr = Math.min(window.devicePixelRatio || 1, 1.5);
     var width = 1, height = 1, shapes = [], raf = 0, lastTs = 0;
+    var isSmallScreen = !!(window.matchMedia && window.matchMedia('(max-width: 839px)').matches);
+    var frameInterval = isSmallScreen ? 33 : 16;   // 窄屏约 30fps，桌面最多 60fps
+    var speedScale = isSmallScreen ? 0.5 : 0.7;    // 放慢移动速度，降低持续绘制压力
+    var active = false, overlayOpen = false, lastOverlayCheck = 0;
     var reduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     // 滚动或删除动画期间暂停背景绘制，避免抢占滚动合成
     var pausedUntil = 0;
@@ -17224,6 +17562,7 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
     var pointerX = 0, pointerY = 0, ampX = 14, ampY = 10;
     function resetBgTarget(){ pointerX = 0; pointerY = 0; }
     chat.addEventListener('mousemove', function(e){
+      if (isSmallScreen) return;
       var rect = chat.getBoundingClientRect();
       if (!rect.width || !rect.height) return;
       pointerX = Math.max(-1, Math.min(1,
@@ -17527,14 +17866,18 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
     function step(now){
       raf = 0;
       if (document.hidden){ raf = requestAnimationFrame(step); return; }
-      if (now < pausedUntil){
+      if (!active){ lastTs = 0; return; }
+      if (now - lastOverlayCheck > 500){
+        lastOverlayCheck = now;
+        overlayOpen = !!document.querySelector('.modal-mask.open, #drawer.open, #imgViewer.open');
+      }
+      if (overlayOpen || now < pausedUntil){
         lastTs = now; raf = requestAnimationFrame(step); return;
       }
       if (!lastTs) lastTs = now;
       var elapsed = now - lastTs;
-      // 目标 60fps：高刷屏最多每 16ms 更新一次，同时保持原有移动速度不变
-      if (elapsed < 16){ raf = requestAnimationFrame(step); return; }
-      var dt = Math.min(60, elapsed) / 16.7;
+      if (elapsed < frameInterval){ raf = requestAnimationFrame(step); return; }
+      var dt = Math.min(60, elapsed) / 16.7 * speedScale;
       lastTs = now;
       for (var i = 0; i < shapes.length; i++){
         var s = shapes[i];
@@ -17555,16 +17898,23 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
       raf = requestAnimationFrame(step);
     }
     function rebuild(){
+      isSmallScreen = !!(window.matchMedia && window.matchMedia('(max-width: 839px)').matches);
+      frameInterval = isSmallScreen ? 33 : 16;
+      speedScale = isSmallScreen ? 0.5 : 0.7;
+      var prevWidth = width, prevHeight = height;
+      var wasActive = active;
       var rect = chat.getBoundingClientRect();
       width = Math.max(1, rect.width);
       height = Math.max(1, rect.height);
+      active = width > 40 && height > 40;
       canvas.width = Math.round(width * dpr);
       canvas.height = Math.round(height * dpr);
       canvas.style.width = width + 'px';
+      canvas.style.bottom = '';
       canvas.style.height = height + 'px';
       // 画布放大 4% 留出移动余量，避免视差移动时露出边缘
-      ampX = Math.min(14, width * 0.018);
-      ampY = Math.min(10, height * 0.018);
+      ampX = isSmallScreen ? 0 : Math.min(14, width * 0.018);
+      ampY = isSmallScreen ? 0 : Math.min(10, height * 0.018);
       bgX = Math.max(-ampX, Math.min(ampX, bgX));
       bgY = Math.max(-ampY, Math.min(ampY, bgY));
       lastBgX = bgX;
@@ -17573,16 +17923,49 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
         bgY.toFixed(2) + 'px,0) scale(1.04)';
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       var count = Math.max(32, Math.min(56, Math.round(width * height / 16000)));
-      shapes = [];
-      for (var i = 0; i < count; i++) shapes.push(makeShape());
+      if (!shapes.length || !wasActive || prevWidth <= 40 || prevHeight <= 40){
+        shapes = [];
+        for (var si = 0; si < count; si++) shapes.push(makeShape());
+      } else {
+        // 键盘弹出/收起只改变可用高度：保留现有图形，按新尺寸缩放位置，
+        // 避免重建时随机换位造成背景“瞬移”。
+        var sx = width / prevWidth;
+        var sy = height / prevHeight;
+        for (var sj = 0; sj < shapes.length; sj++){
+          var s = shapes[sj];
+          s.x *= sx; s.y *= sy;
+          s.tx *= sx; s.ty *= sy;
+          s.size = Math.max(14, Math.min(90, s.size * sx));
+        }
+        for (var sk = shapes.length; sk < count; sk++) shapes.push(makeShape());
+      }
       lastTs = 0;
       draw();
-      if (!reduced && !raf) raf = requestAnimationFrame(step);
+      if (active && !reduced && !raf) raf = requestAnimationFrame(step);
     }
     var resizeTimer = 0;
+    // 键盘弹出前把画布高度冻结在当前聊天区高度：adjustResize 只让底部被键盘
+    // 覆盖，不再触发 canvas 尺寸变化和背景重绘。
+    function freezeForIme(){
+      if (!isSmallScreen || !active) return;
+      var rect = chat.getBoundingClientRect();
+      var keepHeight = Math.max(height, rect.height);
+      if (keepHeight <= 40) return;
+      canvas.style.height = keepHeight + 'px';
+      canvas.style.bottom = 'auto';
+    }
+    var imeInput = document.getElementById('input');
+    if (imeInput) imeInput.addEventListener('focus', freezeForIme);
     function scheduleResize(){
       clearTimeout(resizeTimer);
-      resizeTimer = setTimeout(rebuild, 160);
+      resizeTimer = setTimeout(function(){
+        if (isSmallScreen && imeInput && document.activeElement === imeInput){
+          var rect = chat.getBoundingClientRect();
+          // 宽度不变、仅高度变小：输入法造成的高度变化，保持背景静止
+          if (Math.abs(rect.width - width) < 2 && rect.height < height - 40) return;
+        }
+        rebuild();
+      }, 160);
     }
     if (window.ResizeObserver){
       new ResizeObserver(scheduleResize).observe(chat);
@@ -17592,7 +17975,7 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
     document.addEventListener('visibilitychange', function(){
       if (document.hidden){
         if (raf){ cancelAnimationFrame(raf); raf = 0; }
-      } else if (!reduced && !raf){
+      } else if (active && !reduced && !raf){
         lastTs = 0;
         raf = requestAnimationFrame(step);
       }
@@ -17602,6 +17985,10 @@ WEB_UI_HTML = r'''<!DOCTYPE html>
 
   refreshAll();
   connectSSE();
+  // 表情包空闲预加载：先把数据和前若干张图片解码缓存好，首次打开不卡
+  setTimeout(function(){
+    if (!document.hidden) runWhenIdle(preloadEmojis);
+  }, 1600);
   // 兜底定时同步：SSE 丢事件、页面休眠、代理断开时也能在 10 秒内自动纠正
   setInterval(function(){ if (!document.hidden) refreshAll(); }, 10000);
   document.addEventListener('visibilitychange', function(){ if (!document.hidden) refreshAll(); });
@@ -17716,6 +18103,11 @@ class WebUI:
         has_identity = identity is not None
         fp = fingerprint_from_sign_pub(identity["sign_pub"]) if identity else ""
         last = self.node.store.last_message(row["node_id"])
+        last_body = (last or {}).get("body") or ""
+        # 列表只展示预览：去掉表情 base64 并截断，避免 /api/contacts 变成大包
+        last_preview = emoji_preview_text(last_body)
+        if len(last_preview) > 240:
+            last_preview = last_preview[:240] + "…"
         return {
             "node_id": row["node_id"],
             "alias": row.get("alias"),
@@ -17729,7 +18121,7 @@ class WebUI:
             "group2_capable": bool(identity and identity_has_cap(identity, CAP_GROUP2)),
             "avatar": row.get("avatar") or "",
             "muted": bool(row.get("muted")),
-            "last_message": (last or {}).get("body") or "",
+            "last_message": last_preview,
             "last_message_ts": int((last or {}).get("ts_ms") or 0),
         }
 

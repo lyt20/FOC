@@ -104,6 +104,7 @@ class MainActivity : AppCompatActivity() {
     private var batteryPromptShown = false
     private var webThemeDark = false
     private var chromeDimmed = false
+    private var chromeMedia = false
     private var voiceRecorder: VoiceRecorder? = null
 
     private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
@@ -1352,23 +1353,33 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** 页面被遮罩压暗时，同步压暗系统状态栏/导航栏区域，避免顶部色带。 */
+    /**
+     * 页面被遮罩压暗时，系统栏按同一透明度合成同色，避免状态栏出现灰色色带。
+     * 移动端遮罩统一为 rgba(0,0,0,.45)，故系统栏取面板色 * 0.55。
+     */
     fun setChromeDim(dimmed: Boolean) {
         if (chromeDimmed == dimmed) return
         chromeDimmed = dimmed
         runOnUiThread { applyChromeColors() }
     }
 
+    /** 图片/视频全屏查看器打开时，系统栏改为与查看器一致的纯黑。 */
+    fun setChromeMedia(open: Boolean) {
+        if (chromeMedia == open) return
+        chromeMedia = open
+        runOnUiThread { applyChromeColors() }
+    }
+
     private fun applyChromeColors() {
         val base = if (webThemeDark) Color.parseColor("#16181d") else Color.WHITE
-        val bg = if (chromeDimmed) {
-            Color.rgb(
-                (Color.red(base) * 0.62f).toInt(),
-                (Color.green(base) * 0.62f).toInt(),
-                (Color.blue(base) * 0.62f).toInt()
+        val bg = when {
+            chromeMedia -> Color.BLACK
+            chromeDimmed -> Color.rgb(
+                (Color.red(base) * 0.55f).toInt(),
+                (Color.green(base) * 0.55f).toInt(),
+                (Color.blue(base) * 0.55f).toInt()
             )
-        } else {
-            base
+            else -> base
         }
         root.setBackgroundColor(bg)
         window.decorView.setBackgroundColor(bg)
@@ -1379,8 +1390,9 @@ class MainActivity : AppCompatActivity() {
             window.isNavigationBarContrastEnforced = false
         }
         val controller = WindowInsetsControllerCompat(window, root)
-        controller.isAppearanceLightStatusBars = !webThemeDark
-        controller.isAppearanceLightNavigationBars = !webThemeDark
+        val lightBars = !webThemeDark && !chromeMedia
+        controller.isAppearanceLightStatusBars = lightBars
+        controller.isAppearanceLightNavigationBars = lightBars
     }
 
     fun lockNow() {
