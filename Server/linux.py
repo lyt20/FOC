@@ -131,6 +131,8 @@ PROTOCOL_VERSION = 3       # 帧/握手/信封协议版本（v3 引入握手挑�
 # 客户端握手能力：只接收发件/收件为自己的数据；中继不再向它推送第三方信封。
 # 群聊广播与在线心跳仍会保留，避免群聊/在线状态失效。
 SUB_OWN_CAP = "sub-own"
+SUB_OWN_WATCH_MAX = 1024               # 握手时最多声明多少个“代收联系人”哈希
+SUB_OWN_WATCH_RE = re.compile(r"^[0-9a-f]{64}$")
 SUBSCRIBER_RELAY_TYPES = frozenset(
     {
         "application/x-foc-presence",
@@ -2749,6 +2751,7 @@ class PeerConn:
     probe: bool = False
     priority: bool = False          # 手动/引导/联系人拨号，可占用临时 burst 名额
     peer_own_only: bool = False     # 对端声明只接收自己的数据，中继时跳过第三方信封
+    peer_watch: set[str] = field(default_factory=set)  # 对端代存联系人的哈希
     sub_real_id: str = ""           # 使用传输身份拨号时，经签名绑定的真实账号 ID
     stabilized_at: float = 0.0      # 转为普通连接的时间；0 表示仍是自动连接
     connected_at: float = field(default_factory=time.monotonic)
@@ -3188,8 +3191,14 @@ class DchatNode:
             raise ProtocolError("握手签名无效")
         caps = message.get("caps")
         conn.peer_own_only = isinstance(caps, list) and SUB_OWN_CAP in caps
+        conn.peer_watch = set()
         conn.sub_real_id = ""
         if conn.peer_own_only:
+            raw_watch = message.get("watch")
+            if isinstance(raw_watch, list):
+                for item in raw_watch[:SUB_OWN_WATCH_MAX]:
+                    if isinstance(item, str) and SUB_OWN_WATCH_RE.match(item):
+                        conn.peer_watch.add(item)
             sub_real = message.get("sub_real")
             if isinstance(sub_real, dict):
                 try:
@@ -4449,6 +4458,9 @@ class DchatNode:
             return True
         if conn.sub_real_id and target == conn.sub_real_id:
             return True
+        if isinstance(target, str) and conn.peer_watch:
+            if hashlib.sha256(target.encode("utf-8")).hexdigest() in conn.peer_watch:
+                return True
         return envelope.get("content_type") in SUBSCRIBER_RELAY_TYPES
 
     async def _send_relay_job(self, conn: PeerConn, items: list[dict]) -> int:
